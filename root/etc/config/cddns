@@ -6,7 +6,8 @@ config cddns 'global'
 	option log_lines '200'
 
 # Example service section (add more via the web UI):
-# config service
+# config service 'home'
+#	option label '家里 IPv4'
 #	option enabled '1'
 #	option provider 'tencent'        # tencent | aliyun
 #	option domain 'example.com'

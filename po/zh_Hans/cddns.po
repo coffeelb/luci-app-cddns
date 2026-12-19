@@ -102,3 +102,12 @@ msgstr "留空表示根记录（@）"
 
 msgid "Update failed, please check the log."
 msgstr "更新失败，请查看下方日志。"
+
+msgid "Edit service: %s"
+msgstr "编辑服务：%s"
+
+msgid "Name"
+msgstr "名称"
+
+msgid "My DDNS"
+msgstr "我的 DDNS"

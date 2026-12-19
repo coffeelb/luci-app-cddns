@@ -54,9 +54,12 @@ return view.extend({
 
 		s = m.section(form.GridSection, 'service', _('DDNS Services'));
 		s.addremove = true;
-		s.anonymous = true;
+		s.anonymous = false;
 		s.sortable = true;
 		s.nodescriptions = true;
+
+		s.sectiontitle = function (sid) { return m.data.get('cddns', sid, 'label') || sid; };
+		s.modaltitle = function (sid) { return _('Edit service: %s').format(s.sectiontitle(sid)); };
 
 		var renderServices = s.render;
 		s.render = function () {
@@ -106,8 +109,12 @@ return view.extend({
 				return;
 			}
 			if (typeof origHandleAdd === 'function')
-				return origHandleAdd.call(this, ev);
+				return origHandleAdd.apply(this, arguments);
 		};
+
+		o = s.option(form.Value, 'label', _('Name'));
+		o.modalonly = true; o.rmempty = false; o.placeholder = _('My DDNS');
+		o.load = function (sid) { return m.data.get('cddns', sid, 'label') || sid; };
 
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.default = '1';
