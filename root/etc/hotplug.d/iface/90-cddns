@@ -16,9 +16,11 @@ config_get_bool genabled global enabled 1
 match=0
 iface_pick() {
 	[ "$match" = "1" ] && return 0
-	local e i
+	local e s i
 	config_get_bool e "$1" enabled 1
 	[ "$e" = "1" ] || return 0
+	config_get s "$1" ip_source iface
+	[ "$s" = "custom" ] && return 0
 	config_get i "$1" iface wan
 	[ "$i" = "$INTERFACE" ] && match=1
 }

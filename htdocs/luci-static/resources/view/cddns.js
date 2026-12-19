@@ -59,7 +59,7 @@ return view.extend({
 		s.nodescriptions = true;
 
 		s.sectiontitle = function (sid) { return m.data.get('cddns', sid, 'label') || sid; };
-		s.modaltitle = function (sid) { return _('Edit service: %s').format(s.sectiontitle(sid)); };
+		s.modaltitle = function (sid) { return _('Edit service: %s').format(m.data.get('cddns', sid, 'label') || sid); };
 
 		var renderServices = s.render;
 		s.render = function () {
