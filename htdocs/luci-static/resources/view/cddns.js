@@ -116,11 +116,6 @@ return view.extend({
 		o.modalonly = true; o.rmempty = false; o.placeholder = _('My DDNS');
 		o.load = function (sid) { return m.data.get('cddns', sid, 'label') || sid; };
 
-		o = s.option(form.Flag, 'enabled', _('Enable'));
-		o.default = '1';
-		o.rmempty = false;
-		o.editable = true;
-
 		o = s.option(form.ListValue, 'provider', _('Provider'));
 		o.value('tencent', _('Tencent Cloud (DNSPod)'));
 		o.value('aliyun', _('Alibaba Cloud (Alidns)'));
@@ -139,6 +134,12 @@ return view.extend({
 		o.value('A', _('A (IPv4)'));
 		o.value('AAAA', _('AAAA (IPv6)'));
 		o.default = 'A';
+
+		o = s.option(form.Flag, 'enabled', _('Enable'));
+		o.modalonly = false;
+		o.default = '1';
+		o.rmempty = false;
+		o.editable = true;
 
 		o = s.option(form.ListValue, 'ip_source', _('IP Source'));
 		o.value('iface', _('Network Interface'));
