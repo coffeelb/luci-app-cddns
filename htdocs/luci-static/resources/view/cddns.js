@@ -171,6 +171,14 @@ return view.extend({
 		o.password = true;
 		o.rmempty = false;
 		o.modalonly = true;
+		var renderSecretKey = o.renderWidget;
+		o.renderWidget = function () {
+			var node = renderSecretKey.apply(this, arguments);
+			var input = node.querySelector && node.querySelector('input');
+			if (input)
+				input.setAttribute('autocomplete', 'new-password');
+			return node;
+		};
 
 		s = m.section(form.TypedSection, 'logview', _('CDDNS Log'));
 		s.anonymous = true;
