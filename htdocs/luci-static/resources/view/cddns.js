@@ -6,6 +6,33 @@
 'require poll';
 'require tools.widgets as widgets';
 
+var LOG_POLL_INTERVAL = 5;
+var LOG_CSS = [
+	'.cddns-log-view {',
+	'	width: 100%;',
+	'	margin: 0;',
+	'	padding: 12px 14px;',
+	'	min-height: 44px;',
+	'	max-height: 280px;',
+	'	overflow: auto;',
+	'	border: none;',
+	'	border-radius: 6px;',
+	'	box-shadow: none;',
+	'	box-sizing: border-box;',
+	'	background: #f5f5f5;',
+	'	color: #404040;',
+	'	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", sans-serif;',
+	'	font-size: 13px;',
+	'	line-height: 1.55;',
+	'	white-space: pre;',
+	'	word-break: normal;',
+	'}',
+	'html[data-darkmode="true"] .cddns-log-view {',
+	'	background: rgba(255, 255, 255, .06);',
+	'	color: #d1d5db;',
+	'}'
+].join('\n');
+
 return view.extend({
 	load: function () {
 		return fs.trimmed('/var/log/cddns.log').catch(function () { return ''; });
@@ -22,7 +49,7 @@ return view.extend({
 				if (res !== lastLog && logBox) {
 					var atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 20;
 					lastLog = res;
-					logBox.value = res || _('No log yet.');
+					logBox.textContent = res || _('No log yet.');
 					if (atBottom)
 						logBox.scrollTop = logBox.scrollHeight;
 				}
@@ -196,7 +223,7 @@ return view.extend({
 						return fs.exec('/usr/bin/cddns', [ 'clearlog' ]).then(function () {
 							lastLog = '';
 							if (logBox) {
-								logBox.value = _('No log yet.');
+								logBox.textContent = _('No log yet.');
 								logBox.scrollTop = 0;
 							}
 						}).catch(function (e) {
@@ -206,11 +233,15 @@ return view.extend({
 				}, [ _('Clear Log') ]);
 				var title = sectionEl.firstElementChild;
 				var header = E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:.5em; margin-bottom:.5em' });
+				var node = sectionEl.querySelector('.cbi-section-node');
 
 				title.style.margin = '0';
 				sectionEl.insertBefore(header, title);
 				header.appendChild(title);
 				header.appendChild(btnClear);
+
+				if (node)
+					node.style.padding = '1em';
 
 				return sectionEl;
 			});
@@ -218,16 +249,14 @@ return view.extend({
 
 		o = s.option(form.DummyValue, '_logview');
 		o.render = L.bind(function () {
-			logBox = E('textarea', {
-				'class': 'cbi-input-textarea',
-				'readonly': 'readonly',
-				'wrap': 'off',
-				'rows': 20,
-				'style': 'width:100%; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; line-height:1.45'
-			});
-			logBox.value = lastLog || _('No log yet.');
+			logBox = E('pre', { 'class': 'cddns-log-view' });
+			logBox.textContent = lastLog || _('No log yet.');
 
-			return E('div', { 'style': 'width:100%' }, [ logBox ]);
+			return E('div', { 'style': 'width:100%' }, [
+				logBox,
+				E('div', { 'style': 'margin-top: 6px; text-align: right' },
+					E('small', {}, _('Refresh every %d seconds.').format(LOG_POLL_INTERVAL)))
+			]);
 		}, this);
 
 		var mapParse = m.parse;
@@ -246,6 +275,8 @@ return view.extend({
 		};
 
 		return m.render().then(L.bind(function (mapEl) {
+			mapEl.insertBefore(E('style', [ LOG_CSS ]), mapEl.firstChild);
+
 			window.setTimeout(function () {
 				if (logBox && lastLog)
 					logBox.scrollTop = logBox.scrollHeight;
@@ -253,7 +284,7 @@ return view.extend({
 
 			poll.add(function () {
 				return document.hidden ? Promise.resolve() : refreshLog();
-			}, 5);
+			}, LOG_POLL_INTERVAL);
 
 			return mapEl;
 		}, this));

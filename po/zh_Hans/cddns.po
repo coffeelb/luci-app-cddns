@@ -119,3 +119,6 @@ msgstr "名称"
 
 msgid "My DDNS"
 msgstr "我的 DDNS"
+
+msgid "Refresh every %d seconds."
+msgstr "每 %d 秒刷新"
