@@ -9,27 +9,11 @@
 var LOG_POLL_INTERVAL = 5;
 var LOG_CSS = [
 	'.cddns-log-view {',
-	'	width: 100%;',
 	'	margin: 0;',
-	'	padding: 12px 14px;',
-	'	min-height: 44px;',
+	'	padding: .5rem;',
 	'	max-height: 280px;',
 	'	overflow: auto;',
-	'	border: none;',
-	'	border-radius: 6px;',
-	'	box-shadow: none;',
-	'	box-sizing: border-box;',
-	'	background: #f5f5f5;',
-	'	color: #404040;',
-	'	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", sans-serif;',
-	'	font-size: 13px;',
-	'	line-height: 1.55;',
-	'	white-space: pre;',
-	'	word-break: normal;',
-	'}',
-	'html[data-darkmode="true"] .cddns-log-view {',
-	'	background: rgba(255, 255, 255, .06);',
-	'	color: #d1d5db;',
+	'	word-break: break-all;',
 	'}'
 ].join('\n');
 
@@ -233,15 +217,11 @@ return view.extend({
 				}, [ _('Clear Log') ]);
 				var title = sectionEl.firstElementChild;
 				var header = E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:.5em; margin-bottom:.5em' });
-				var node = sectionEl.querySelector('.cbi-section-node');
 
 				title.style.margin = '0';
 				sectionEl.insertBefore(header, title);
 				header.appendChild(title);
 				header.appendChild(btnClear);
-
-				if (node)
-					node.style.padding = '1em';
 
 				return sectionEl;
 			});
@@ -252,7 +232,7 @@ return view.extend({
 			logBox = E('pre', { 'class': 'cddns-log-view' });
 			logBox.textContent = lastLog || _('No log yet.');
 
-			return E('div', { 'style': 'width:100%' }, [
+			return E('div', { 'style': 'width:100%; padding:0 10px; box-sizing:border-box' }, [
 				logBox,
 				E('div', { 'style': 'margin-top: 6px; text-align: right' },
 					E('small', {}, _('Refresh every %d seconds.').format(LOG_POLL_INTERVAL)))
