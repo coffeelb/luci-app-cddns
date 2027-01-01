@@ -87,14 +87,8 @@ msgstr "SecretId / Token ID"
 msgid "SecretKey / Token"
 msgstr "SecretKey / Token"
 
-msgid "Cloudflare: optional Zone ID or Email"
-msgstr "Cloudflare：可选填 Zone ID 或邮箱"
-
-msgid "Cloudflare: API Token or Global API Key"
-msgstr "Cloudflare：填写 API Token 或 Global API Key"
-
-msgid "SecretId / Token ID is required."
-msgstr "请填写 SecretId / Token ID。"
+msgid "Cloudflare: API Token"
+msgstr "Cloudflare：填写 API Token"
 
 msgid "No log yet."
 msgstr "暂无日志。"

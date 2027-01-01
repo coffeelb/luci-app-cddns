@@ -16,5 +16,5 @@ config cddns 'global'
 #	option proxied '0'               # cloudflare only: 0 (DNS only) | 1 (Proxied)
 #	option ip_source 'iface'         # iface | url | custom
 #	option iface 'wan'
-#	option secret_id ''              # cloudflare: optional Zone ID or Email
-#	option secret_key ''             # cloudflare: API Token or Global API Key
+#	option secret_id ''              # tencent / aliyun only
+#	option secret_key ''             # cloudflare: API Token

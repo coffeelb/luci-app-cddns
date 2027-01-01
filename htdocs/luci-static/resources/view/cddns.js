@@ -187,23 +187,13 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'secret_id', _('SecretId / Token ID'));
-		o.placeholder = _('Cloudflare: optional Zone ID or Email');
-		o.rmempty = true;
+		o.depends('provider', 'tencent');
+		o.depends('provider', 'aliyun');
+		o.rmempty = false;
 		o.modalonly = true;
-		var parseSecretId = o.parse;
-		o.parse = function (section_id) {
-			if (this.getUIElement(section_id)) {
-				var provider = this.section.formvalue(section_id, 'provider') ||
-					this.map.data.get('cddns', section_id, 'provider');
-				var val = (this.formvalue(section_id) || '').trim();
-				if (provider !== 'cloudflare' && !val)
-					return Promise.reject(new TypeError(_('SecretId / Token ID is required.')));
-			}
-			return parseSecretId.apply(this, arguments);
-		};
 
 		o = s.option(form.Value, 'secret_key', _('SecretKey / Token'));
-		o.placeholder = _('Cloudflare: API Token or Global API Key');
+		o.placeholder = _('Cloudflare: API Token');
 		o.password = true;
 		o.rmempty = false;
 		o.modalonly = true;

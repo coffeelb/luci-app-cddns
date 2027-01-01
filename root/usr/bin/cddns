@@ -491,8 +491,8 @@ cf_req() { # hdr full stage method url [payload]
 	return 0
 }
 
-cloudflare_update() { # sid skey domain sub rtype ip proxied
-	local sid="$1" skey="$2" domain="$3" sub="$4" rtype="$5" ip="$6" proxied="$7"
+cloudflare_update() { # token domain sub rtype ip proxied
+	local token="$1" domain="$2" sub="$3" rtype="$4" ip="$5" proxied="$6"
 	local api="https://api.cloudflare.com/client/v4" hdr="$STATE_DIR/tmp.$$.hdr"
 	local full zone_id rid cur rec_line found cur_proxied want_proxied payload efull eip rc=1
 
@@ -505,36 +505,19 @@ cloudflare_update() { # sid skey domain sub rtype ip proxied
 	want_proxied="false"
 	[ "$proxied" = "1" ] && want_proxied="true"
 
-	# secret_id: empty -> API Token (auto-lookup zone), *@* -> Global API Key, else -> API Token + Zone ID
-	zone_id=""
-	case "$sid" in
-	''|*@*) ;;
-	*[!0-9a-fA-F]*)
-		log ERROR "[Cloudflare][$full] invalid Zone ID in secret_id"
-		return 1
-		;;
-	*) zone_id="$sid" ;;
-	esac
-
-	# write auth header file once to keep credentials out of argv
+	# write auth header file once to keep token out of argv
 	: > "$hdr"
 	chmod 600 "$hdr"
-	case "$sid" in
-	*@*) printf 'X-Auth-Email: %s\nX-Auth-Key: %s\n' "$sid" "$skey" >> "$hdr" ;;
-	*)   printf 'Authorization: Bearer %s\n' "$skey" >> "$hdr" ;;
-	esac
-	printf 'Content-Type: application/json\n' >> "$hdr"
+	printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$token" >> "$hdr"
 
+	if ! cf_req "$hdr" "$full" "zone lookup" GET "$api/zones?name=$(urlencode "$domain")&per_page=50"; then
+		rm -f "$hdr"; return 1
+	fi
+	split_record "$(pick_record "$CF_RESP" "@.result" id status name "active")"
+	zone_id="${rid:-$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)}"
 	if [ -z "$zone_id" ]; then
-		if ! cf_req "$hdr" "$full" "zone lookup" GET "$api/zones?name=$(urlencode "$domain")&per_page=50"; then
-			rm -f "$hdr"; return 1
-		fi
-		split_record "$(pick_record "$CF_RESP" "@.result" id status name "active")"
-		zone_id="${rid:-$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)}"
-		if [ -z "$zone_id" ]; then
-			log ERROR "[Cloudflare][$full] zone not found for domain $domain"
-			rm -f "$hdr"; return 1
-		fi
+		log ERROR "[Cloudflare][$full] zone not found for domain $domain"
+		rm -f "$hdr"; return 1
 	fi
 
 	if ! cf_req "$hdr" "$full" "describe" GET "$api/zones/$zone_id/dns_records?type=$rtype&name=$(urlencode "$full")&per_page=100"; then
@@ -640,7 +623,7 @@ handle_service() {
 		fi
 		;;
 	aliyun)     aliyun_update     "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" ;;
-	cloudflare) cloudflare_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" "$proxied" ;;
+	cloudflare) cloudflare_update "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" "$proxied" ;;
 	*) log ERROR "[$plabel][$fqdn] unknown provider: $provider"; return 1 ;;
 	esac
 	rc=$?
