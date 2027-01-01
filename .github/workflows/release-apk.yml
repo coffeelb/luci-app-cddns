@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  OPENWRT_VERSION: '25.12.6'
+  OPENWRT_VERSION: '25.12.7'
   OPENWRT_TARGET: 'x86/64'
 
 jobs:
@@ -63,12 +63,13 @@ jobs:
         id: sdk
         run: |
           base_url="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}"
+          curl_opts=(--connect-timeout 15 --speed-time 30 --speed-limit 10240 --retry 3 --retry-delay 5)
           mkdir -p /tmp/openwrt-sdk
           cd /tmp/openwrt-sdk
-          curl -fsSLO "${base_url}/sha256sums"
+          curl -fsSLO "${curl_opts[@]}" "${base_url}/sha256sums"
           sdk_tar=$(awk '/openwrt-sdk-.*\.tar\.zst$/ { sub(/^\*/, "", $2); print $2; exit }' sha256sums)
           [ -n "$sdk_tar" ] || { echo "SDK tarball not found in sha256sums" >&2; exit 1; }
-          curl -fsSLO "${base_url}/${sdk_tar}"
+          curl -fsSLO "${curl_opts[@]}" "${base_url}/${sdk_tar}"
           grep -F "${sdk_tar}" sha256sums | sha256sum -c -
           tar --zstd -xf "$sdk_tar"
           sdk_dir="/tmp/openwrt-sdk/${sdk_tar%.tar.zst}"
