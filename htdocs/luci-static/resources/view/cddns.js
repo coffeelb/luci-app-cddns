@@ -150,6 +150,7 @@ return view.extend({
 		o = s.option(form.ListValue, 'record_type', _('Record Type'));
 		o.value('A', _('A (IPv4)'));
 		o.value('AAAA', _('AAAA (IPv6)'));
+		o.value('A+AAAA', _('A + AAAA (IPv4 + IPv6)'));
 		o.default = 'A';
 
 		o = s.option(form.Flag, 'proxied', _('Cloudflare Proxy'));
@@ -177,13 +178,28 @@ return view.extend({
 		o.nocreate = true;
 		o.modalonly = true;
 
+		o = s.option(widgets.NetworkSelect, 'iface6', _('IPv6 Interface'));
+		o.depends({ ip_source: 'iface', record_type: 'A+AAAA' });
+		o.default = 'wan6';
+		o.nocreate = true;
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'ip_url', _('IP Query URL'));
 		o.depends('ip_source', 'url');
 		o.placeholder = 'https://6.ipw.cn (IPv6) / https://4.ipw.cn (IPv4)';
 		o.modalonly = true;
 
+		o = s.option(form.Value, 'ip_url6', _('IPv6 Query URL'));
+		o.depends({ ip_source: 'url', record_type: 'A+AAAA' });
+		o.placeholder = 'https://6.ipw.cn';
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'custom_ip', _('Custom IP'));
 		o.depends('ip_source', 'custom');
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'custom_ip6', _('Custom IPv6'));
+		o.depends({ ip_source: 'custom', record_type: 'A+AAAA' });
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'secret_id', _('SecretId / Token ID'));

@@ -12,9 +12,10 @@ config cddns 'global'
 #	option provider 'tencent'        # tencent | aliyun | cloudflare
 #	option domain 'example.com'
 #	option subdomain 'home'
-#	option record_type 'A'           # A | AAAA
+#	option record_type 'A'           # A | AAAA | A+AAAA
 #	option proxied '0'               # cloudflare only: 0 (DNS only) | 1 (Proxied)
 #	option ip_source 'iface'         # iface | url | custom
 #	option iface 'wan'
+#	option iface6 'wan6'             # A+AAAA only
 #	option secret_id ''              # tencent / aliyun only
 #	option secret_key ''             # cloudflare: API Token

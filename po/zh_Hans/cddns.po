@@ -60,6 +60,9 @@ msgstr "A（IPv4）"
 msgid "AAAA (IPv6)"
 msgstr "AAAA（IPv6）"
 
+msgid "A + AAAA (IPv4 + IPv6)"
+msgstr "A + AAAA（IPv4 + IPv6）"
+
 msgid "IP Source"
 msgstr "IP 来源"
 
@@ -75,11 +78,20 @@ msgstr "自定义"
 msgid "Interface"
 msgstr "接口"
 
+msgid "IPv6 Interface"
+msgstr "IPv6 接口"
+
 msgid "IP Query URL"
 msgstr "IP 查询 URL"
 
+msgid "IPv6 Query URL"
+msgstr "IPv6 查询 URL"
+
 msgid "Custom IP"
 msgstr "自定义 IP"
+
+msgid "Custom IPv6"
+msgstr "自定义 IPv6"
 
 msgid "SecretId / Token ID"
 msgstr "SecretId / Token ID"

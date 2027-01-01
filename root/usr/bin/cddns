@@ -550,7 +550,8 @@ cloudflare_update() { # token domain sub rtype ip proxied
 
 handle_service() {
 	local sec="$1"
-	local enabled provider domain subdomain record_type ip_source iface ip_url custom_ip secret_id secret_key proxied ip v6 rc plabel tc_mode
+	local enabled provider domain subdomain record_type ip_source iface iface6 ip_url ip_url6 custom_ip custom_ip6 secret_id secret_key proxied
+	local ip v6 plabel tc_mode fqdn rtypes rtype cur_iface cur_url cur_custom rc=0
 
 	config_get_bool enabled "$sec" enabled 1
 	[ "$enabled" = "1" ] || return 0
@@ -567,8 +568,11 @@ handle_service() {
 	config_get record_type "$sec" record_type A
 	config_get ip_source "$sec" ip_source iface
 	config_get iface "$sec" iface wan
+	config_get iface6 "$sec" iface6 wan6
 	config_get ip_url "$sec" ip_url
+	config_get ip_url6 "$sec" ip_url6
 	config_get custom_ip "$sec" custom_ip
+	config_get custom_ip6 "$sec" custom_ip6
 	config_get secret_id "$sec" secret_id
 	config_get secret_key "$sec" secret_key
 	config_get_bool proxied "$sec" proxied 0
@@ -577,6 +581,7 @@ handle_service() {
 	secret_id=$(printf '%s' "$secret_id" | tr -d ' \t\r\n')
 	secret_key=$(printf '%s' "$secret_key" | tr -d ' \t\r\n')
 	custom_ip=$(printf '%s' "$custom_ip" | tr -d ' \t\r\n')
+	custom_ip6=$(printf '%s' "$custom_ip6" | tr -d ' \t\r\n')
 
 	# provider display label, matching the update-path log tags
 	tc_mode="token"
@@ -593,41 +598,44 @@ handle_service() {
 		return 1
 	fi
 
-	if [ "$ip_source" = "url" ] && [ -z "$ip_url" ]; then
-		# per-record-type default query endpoint (IPv4 vs IPv6)
-		if [ "$record_type" = "AAAA" ]; then
-			ip_url="https://6.ipw.cn"
-		else
-			ip_url="https://4.ipw.cn"
-		fi
-	fi
+	fqdn="${subdomain:-@}.${domain}"
+	rtypes="$record_type"
+	[ "$record_type" = "A+AAAA" ] && rtypes="A AAAA"
 
-	local fqdn="${subdomain:-@}.${domain}"
-	v6=0; [ "$record_type" = "AAAA" ] && v6=1
-	ip=$(get_ip "$ip_source" "$iface" "$ip_url" "$custom_ip" "$v6")
-	if [ -z "$ip" ]; then
-		log ERROR "[$plabel][$fqdn] failed to obtain IP address (source=$ip_source iface=$iface)"
-		return 2
-	fi
-	if ! validate_ip "$ip" "$record_type"; then
-		log ERROR "[$plabel][$fqdn] invalid IP ($ip) for record type $record_type"
-		return 1
-	fi
-
-	case "$provider" in
-	tencent)
-		if [ "$tc_mode" = "cam" ]; then
-			tencent_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip"
-		else
-			dnspod_token_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip"
+	for rtype in $rtypes; do
+		cur_iface="$iface"; cur_url="$ip_url"; cur_custom="$custom_ip"
+		if [ "$record_type" = "A+AAAA" ] && [ "$rtype" = "AAAA" ]; then
+			cur_iface="$iface6"; cur_url="$ip_url6"; cur_custom="$custom_ip6"
 		fi
-		;;
-	aliyun)     aliyun_update     "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" ;;
-	cloudflare) cloudflare_update "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" "$proxied" ;;
-	*) log ERROR "[$plabel][$fqdn] unknown provider: $provider"; return 1 ;;
-	esac
-	rc=$?
-	return $rc
+		if [ "$ip_source" = "url" ] && [ -z "$cur_url" ]; then
+			[ "$rtype" = "AAAA" ] && cur_url="https://6.ipw.cn" || cur_url="https://4.ipw.cn"
+		fi
+
+		v6=0; [ "$rtype" = "AAAA" ] && v6=1
+		ip=$(get_ip "$ip_source" "$cur_iface" "$cur_url" "$cur_custom" "$v6")
+		if [ -z "$ip" ]; then
+			log ERROR "[$plabel][$fqdn][$rtype] failed to obtain IP address (source=$ip_source iface=$cur_iface)"
+			rc=2; continue
+		fi
+		if ! validate_ip "$ip" "$rtype"; then
+			log ERROR "[$plabel][$fqdn][$rtype] invalid IP ($ip) for record type $rtype"
+			rc=1; continue
+		fi
+
+		case "$provider" in
+		tencent)
+			if [ "$tc_mode" = "cam" ]; then
+				tencent_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1
+			else
+				dnspod_token_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1
+			fi
+			;;
+		aliyun)     aliyun_update     "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1 ;;
+		cloudflare) cloudflare_update "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" "$proxied" || rc=1 ;;
+		*) log ERROR "[$plabel][$fqdn] unknown provider: $provider"; return 1 ;;
+		esac
+	done
+	return "$rc"
 }
 
 # run one service and record any failure so do_update can report it

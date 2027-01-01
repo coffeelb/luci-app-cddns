@@ -32,12 +32,12 @@ OpenWrt/ImmortalWrt 腾讯云 (DNSPod / DNSPod Token)、阿里云 (Alidns) 及 C
 ## 配置说明
 
 - 全局：是否启用、更新间隔（可选 5/10/15/20/30/60 分钟，默认 15）、日志保留行数
-- 每条 DDNS 记录：服务商（腾讯云 / 阿里云 / Cloudflare）、域名、子域名、记录类型（A / AAAA）、
+- 每条 DDNS 记录：服务商（腾讯云 / 阿里云 / Cloudflare）、域名、子域名、记录类型（A / AAAA / A+AAAA 双栈）、
   Cloudflare 代理开关（小黄云，仅 Cloudflare 显示，默认关闭）、
   IP 来源（网络接口 / URL / 自定义）、SecretId / Token ID（选择 Cloudflare 时自动隐藏）、SecretKey / Token
 - 通过 URL 获取 IP 时，仅支持 `http://` 和 `https://`。
-- AAAA（IPv6）记录：IP 来源为"网络接口"时，接口请填承载公网 IPv6 的接口
-  （如 `wan6`）；若接口取不到地址，可改用 URL 来源（默认查询 `6.ipw.cn`）
+- AAAA / A+AAAA（IPv6）记录：IP 来源为"网络接口"时，IPv6 接口请填承载公网 IPv6 的接口
+  （默认 `wan6`）；若接口取不到地址，可改用 URL 来源（默认分别查询 `4.ipw.cn` 与 `6.ipw.cn`）
 - 最多添加 5 个 DDNS 服务（前端与后端均限制）
 - IP 未变化时输出 `[INFO] ... IP unchanged` 日志，不执行更新
   （仍会查询远端记录以保持一致性；Cloudflare 同时比对代理状态，开关变更会触发更新）
