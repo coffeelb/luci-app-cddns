@@ -12,8 +12,8 @@ msgstr ""
 msgid "CDDNS"
 msgstr "CDDNS"
 
-msgid "Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token) and Alibaba Cloud (Alidns)."
-msgstr "腾讯云 (DNSPod / DNSPod Token) 及阿里云 (Alidns) 动态 DNS 客户端。"
+msgid "Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), and Cloudflare."
+msgstr "腾讯云 (DNSPod / DNSPod Token)、阿里云 (Alidns) 及 Cloudflare 动态 DNS 客户端。"
 
 msgid "Global Settings"
 msgstr "全局设置"
@@ -38,6 +38,12 @@ msgstr "腾讯云 (DNSPod)"
 
 msgid "Alibaba Cloud (Alidns)"
 msgstr "阿里云 (Alidns)"
+
+msgid "Cloudflare"
+msgstr "Cloudflare"
+
+msgid "Cloudflare Proxy"
+msgstr "Cloudflare 代理（小黄云）"
 
 msgid "Domain"
 msgstr "域名"
@@ -80,6 +86,15 @@ msgstr "SecretId / Token ID"
 
 msgid "SecretKey / Token"
 msgstr "SecretKey / Token"
+
+msgid "Cloudflare: optional Zone ID or Email"
+msgstr "Cloudflare：可选填 Zone ID 或邮箱"
+
+msgid "Cloudflare: API Token or Global API Key"
+msgstr "Cloudflare：填写 API Token 或 Global API Key"
+
+msgid "SecretId / Token ID is required."
+msgstr "请填写 SecretId / Token ID。"
 
 msgid "No log yet."
 msgstr "暂无日志。"

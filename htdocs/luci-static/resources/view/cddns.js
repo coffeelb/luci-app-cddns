@@ -40,8 +40,20 @@ return view.extend({
 			}).catch(function () {});
 		};
 
+		var prependHeaderBtn = function (sectionEl, btn) {
+			var title = sectionEl.firstElementChild;
+			var header = E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:.5em; margin-bottom:.5em' });
+
+			title.style.margin = '0';
+			sectionEl.insertBefore(header, title);
+			header.appendChild(title);
+			header.appendChild(btn);
+
+			return sectionEl;
+		};
+
 		m = new form.Map('cddns', _('CDDNS'),
-			_('Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token) and Alibaba Cloud (Alidns).'));
+			_('Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), and Cloudflare.'));
 
 		s = m.section(form.NamedSection, 'global', 'cddns', _('Global Settings'));
 		s.anonymous = true;
@@ -99,15 +111,8 @@ return view.extend({
 				}, [ _('Update Now') ]);
 				if (disabled)
 					btnUpdate.disabled = true;
-				var title = sectionEl.firstElementChild;
-				var header = E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:.5em; margin-bottom:.5em' });
 
-				title.style.margin = '0';
-				sectionEl.insertBefore(header, title);
-				header.appendChild(title);
-				header.appendChild(btnUpdate);
-
-				return sectionEl;
+				return prependHeaderBtn(sectionEl, btnUpdate);
 			});
 		};
 
@@ -130,6 +135,7 @@ return view.extend({
 		o = s.option(form.ListValue, 'provider', _('Provider'));
 		o.value('tencent', _('Tencent Cloud (DNSPod)'));
 		o.value('aliyun', _('Alibaba Cloud (Alidns)'));
+		o.value('cloudflare', _('Cloudflare'));
 
 		o = s.option(form.Value, 'domain', _('Domain'));
 		o.placeholder = 'example.com';
@@ -145,6 +151,12 @@ return view.extend({
 		o.value('A', _('A (IPv4)'));
 		o.value('AAAA', _('AAAA (IPv6)'));
 		o.default = 'A';
+
+		o = s.option(form.Flag, 'proxied', _('Cloudflare Proxy'));
+		o.depends('provider', 'cloudflare');
+		o.default = '0';
+		o.rmempty = false;
+		o.modalonly = true;
 
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.modalonly = false;
@@ -175,10 +187,23 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'secret_id', _('SecretId / Token ID'));
-		o.rmempty = false;
+		o.placeholder = _('Cloudflare: optional Zone ID or Email');
+		o.rmempty = true;
 		o.modalonly = true;
+		var parseSecretId = o.parse;
+		o.parse = function (section_id) {
+			if (this.getUIElement(section_id)) {
+				var provider = this.section.formvalue(section_id, 'provider') ||
+					this.map.data.get('cddns', section_id, 'provider');
+				var val = (this.formvalue(section_id) || '').trim();
+				if (provider !== 'cloudflare' && !val)
+					return Promise.reject(new TypeError(_('SecretId / Token ID is required.')));
+			}
+			return parseSecretId.apply(this, arguments);
+		};
 
 		o = s.option(form.Value, 'secret_key', _('SecretKey / Token'));
+		o.placeholder = _('Cloudflare: API Token or Global API Key');
 		o.password = true;
 		o.rmempty = false;
 		o.modalonly = true;
@@ -215,15 +240,8 @@ return view.extend({
 						});
 					})
 				}, [ _('Clear Log') ]);
-				var title = sectionEl.firstElementChild;
-				var header = E('div', { 'style': 'display:flex; align-items:center; justify-content:space-between; gap:.5em; margin-bottom:.5em' });
 
-				title.style.margin = '0';
-				sectionEl.insertBefore(header, title);
-				header.appendChild(title);
-				header.appendChild(btnClear);
-
-				return sectionEl;
+				return prependHeaderBtn(sectionEl, btnClear);
 			});
 		};
 

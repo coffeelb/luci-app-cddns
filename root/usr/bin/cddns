@@ -1,5 +1,5 @@
 #!/bin/sh
-# CDDNS core updater: Tencent Cloud (DNSPod) + Alibaba Cloud (Alidns)
+# CDDNS core updater: Tencent Cloud (DNSPod) + Alibaba Cloud (Alidns) + Cloudflare
 # POSIX/ash only, no bashisms.
 
 . /lib/functions.sh
@@ -21,7 +21,7 @@ mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null
 # keep plaintext credentials out of other local users' reach (uci rewrites this on save)
 chmod 600 /etc/config/cddns 2>/dev/null
-trap 'rm -f "$STATE_DIR/dnspod.$$."* "$STATE_DIR/aliyun.$$."*; unlock' EXIT INT TERM
+trap 'rm -f "$STATE_DIR/tmp.$$."*; unlock' EXIT INT TERM
 
 log() {
 	local lvl="$1"; shift
@@ -289,8 +289,8 @@ tencent_update() { # sid skey domain sub rtype ip
 dnspod_post() { # url "k v" ...
 	local url="$1"; shift
 	local body tmp kv k v first
-	body="$STATE_DIR/dnspod.$$.body"
-	tmp="$STATE_DIR/dnspod.$$.kv"
+	body="$STATE_DIR/tmp.$$.body"
+	tmp="$STATE_DIR/tmp.$$.kv"
 	: > "$body"
 	: > "$tmp"
 	chmod 600 "$body" "$tmp"
@@ -384,7 +384,7 @@ aliyun_call() { # ak sk action "K V" "K V" ...
 
 	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 	nonce=$(openssl rand -hex 16 2>/dev/null)
-	tmp="$STATE_DIR/aliyun.$$.kv"
+	tmp="$STATE_DIR/tmp.$$.kv"
 
 	{
 		echo "AccessKeyId $ak"
@@ -415,7 +415,7 @@ aliyun_update() { # ak sk domain sub rtype ip
 	local full resp code msg rid cur rec_line found
 
 	# root "@" records use the bare domain for the query and "@" for RR
-	if [ -z "$sub" ]; then
+	if [ -z "$sub" ] || [ "$sub" = "@" ]; then
 		sub="@"
 		full="$domain"
 	else
@@ -466,9 +466,108 @@ aliyun_update() { # ak sk domain sub rtype ip
 	return 0
 }
 
+# Cloudflare API v4 request helper; sets CF_RESP and logs network/API errors
+cf_req() { # hdr full stage method url [payload]
+	local hdr="$1" full="$2" stage="$3" method="$4" url="$5" payload="$6"
+	local success code msg
+
+	if [ -n "$payload" ]; then
+		CF_RESP=$(curl -sS -m 20 -X "$method" "$url" -H @"$hdr" -d "$payload" 2>/dev/null)
+	else
+		CF_RESP=$(curl -sS -m 20 -X "$method" "$url" -H @"$hdr" 2>/dev/null)
+	fi
+	if [ -z "$CF_RESP" ]; then
+		log ERROR "[Cloudflare][$full] no response from API (network error)"
+		return 1
+	fi
+	success=$(jsonfilter -s "$CF_RESP" -e '@.success' 2>/dev/null)
+	if [ "$success" != "true" ]; then
+		code=$(jsonfilter -s "$CF_RESP" -e '@.errors[0].code' 2>/dev/null)
+		msg=$(jsonfilter -s "$CF_RESP" -e '@.errors[0].message' 2>/dev/null)
+		[ -n "$code" ] && msg="${code}${msg:+ $msg}"
+		log ERROR "[Cloudflare][$full] $stage failed: ${msg:-unknown error}"
+		return 1
+	fi
+	return 0
+}
+
+cloudflare_update() { # sid skey domain sub rtype ip proxied
+	local sid="$1" skey="$2" domain="$3" sub="$4" rtype="$5" ip="$6" proxied="$7"
+	local api="https://api.cloudflare.com/client/v4" hdr="$STATE_DIR/tmp.$$.hdr"
+	local full zone_id rid cur rec_line found cur_proxied want_proxied payload efull eip rc=1
+
+	if [ -z "$sub" ] || [ "$sub" = "@" ]; then
+		full="$domain"
+	else
+		full="$sub.$domain"
+	fi
+
+	want_proxied="false"
+	[ "$proxied" = "1" ] && want_proxied="true"
+
+	# secret_id: empty -> API Token (auto-lookup zone), *@* -> Global API Key, else -> API Token + Zone ID
+	zone_id=""
+	case "$sid" in
+	''|*@*) ;;
+	*[!0-9a-fA-F]*)
+		log ERROR "[Cloudflare][$full] invalid Zone ID in secret_id"
+		return 1
+		;;
+	*) zone_id="$sid" ;;
+	esac
+
+	# write auth header file once to keep credentials out of argv
+	: > "$hdr"
+	chmod 600 "$hdr"
+	case "$sid" in
+	*@*) printf 'X-Auth-Email: %s\nX-Auth-Key: %s\n' "$sid" "$skey" >> "$hdr" ;;
+	*)   printf 'Authorization: Bearer %s\n' "$skey" >> "$hdr" ;;
+	esac
+	printf 'Content-Type: application/json\n' >> "$hdr"
+
+	if [ -z "$zone_id" ]; then
+		if ! cf_req "$hdr" "$full" "zone lookup" GET "$api/zones?name=$(urlencode "$domain")&per_page=50"; then
+			rm -f "$hdr"; return 1
+		fi
+		split_record "$(pick_record "$CF_RESP" "@.result" id status name "active")"
+		zone_id="${rid:-$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)}"
+		if [ -z "$zone_id" ]; then
+			log ERROR "[Cloudflare][$full] zone not found for domain $domain"
+			rm -f "$hdr"; return 1
+		fi
+	fi
+
+	if ! cf_req "$hdr" "$full" "describe" GET "$api/zones/$zone_id/dns_records?type=$rtype&name=$(urlencode "$full")&per_page=100"; then
+		rm -f "$hdr"; return 1
+	fi
+
+	rid=$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)
+	cur=$(jsonfilter -s "$CF_RESP" -e '@.result[0].content' 2>/dev/null)
+	cur_proxied=$(jsonfilter -s "$CF_RESP" -e '@.result[0].proxied' 2>/dev/null)
+
+	efull=$(json_escape "$full")
+	eip=$(json_escape "$ip")
+
+	if [ -n "$rid" ]; then
+		if [ "$cur" = "$ip" ] && [ "$cur_proxied" = "$want_proxied" ]; then
+			log INFO "[Cloudflare][$full] IP unchanged ($ip, proxied=$want_proxied)"
+			rm -f "$hdr"; return 0
+		fi
+		payload="{\"type\":\"$rtype\",\"name\":\"$efull\",\"content\":\"$eip\",\"proxied\":$want_proxied}"
+		cf_req "$hdr" "$full" "update" PATCH "$api/zones/$zone_id/dns_records/$rid" "$payload" && rc=0
+	else
+		payload="{\"type\":\"$rtype\",\"name\":\"$efull\",\"content\":\"$eip\",\"ttl\":1,\"proxied\":$want_proxied}"
+		cf_req "$hdr" "$full" "update" POST "$api/zones/$zone_id/dns_records" "$payload" && rc=0
+	fi
+
+	rm -f "$hdr"
+	[ "$rc" = "0" ] && log INFO "[Cloudflare][$full] updated to $ip (proxied=$want_proxied)"
+	return "$rc"
+}
+
 handle_service() {
 	local sec="$1"
-	local enabled provider domain subdomain record_type ip_source iface ip_url custom_ip secret_id secret_key ip v6 rc plabel tc_mode
+	local enabled provider domain subdomain record_type ip_source iface ip_url custom_ip secret_id secret_key proxied ip v6 rc plabel tc_mode
 
 	config_get_bool enabled "$sec" enabled 1
 	[ "$enabled" = "1" ] || return 0
@@ -489,6 +588,7 @@ handle_service() {
 	config_get custom_ip "$sec" custom_ip
 	config_get secret_id "$sec" secret_id
 	config_get secret_key "$sec" secret_key
+	config_get_bool proxied "$sec" proxied 0
 
 	# strip stray whitespace from copy-pasted credentials and custom IPs
 	secret_id=$(printf '%s' "$secret_id" | tr -d ' \t\r\n')
@@ -501,11 +601,12 @@ handle_service() {
 	tencent:AKID*) plabel="Tencent"; tc_mode="cam" ;;
 	tencent:*)     plabel="DNSPod" ;;
 	aliyun:*)      plabel="Aliyun" ;;
+	cloudflare:*)  plabel="Cloudflare" ;;
 	*)             plabel="$provider" ;;
 	esac
 
-	if [ -z "$domain" ] || [ -z "$secret_id" ] || [ -z "$secret_key" ]; then
-		log ERROR "[$plabel] missing domain/secret_id/secret_key, skipped"
+	if [ -z "$domain" ] || [ -z "$secret_key" ] || { [ "$provider" != "cloudflare" ] && [ -z "$secret_id" ]; }; then
+		log ERROR "[$plabel] missing required domain/credentials, skipped"
 		return 1
 	fi
 
@@ -538,7 +639,8 @@ handle_service() {
 			dnspod_token_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip"
 		fi
 		;;
-	aliyun)  aliyun_update  "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" ;;
+	aliyun)     aliyun_update     "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" ;;
+	cloudflare) cloudflare_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$record_type" "$ip" "$proxied" ;;
 	*) log ERROR "[$plabel][$fqdn] unknown provider: $provider"; return 1 ;;
 	esac
 	rc=$?
