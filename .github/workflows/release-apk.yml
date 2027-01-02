@@ -51,7 +51,6 @@ jobs:
 
       - name: Validate package files
         run: |
-          sh -n root/usr/bin/cddns
           sh -n root/etc/init.d/cddns
           sh -n root/etc/hotplug.d/iface/90-cddns
           jq empty root/usr/share/luci/menu.d/luci-app-cddns.json
@@ -83,6 +82,9 @@ jobs:
           ln -sfn "${GITHUB_WORKSPACE}" package/luci-app-cddns
           make defconfig
           make package/feeds/luci/luci-base/host/compile -j"$(nproc)" V=s
+          if [ -x staging_dir/host/bin/ucode ]; then
+            staging_dir/host/bin/ucode -c -o /dev/null "${GITHUB_WORKSPACE}/root/usr/bin/cddns"
+          fi
           make -r -C package/luci-app-cddns TOPDIR="$PWD" \
             CONFIG_PACKAGE_luci-app-cddns=m \
             CONFIG_PACKAGE_luci-i18n-cddns-zh-cn=m \

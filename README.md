@@ -4,7 +4,7 @@ OpenWrt/ImmortalWrt 腾讯云 (DNSPod / DNSPod Token)、阿里云 (Alidns) 及 C
 
 - 前端 100% JS（`form.js` + `view.js`）
 - 菜单、ACL 均为 JSON 声明式文件
-- 后端为纯 POSIX shell（`ash` 兼容），自行实现三家 API 调用
+- 后端采用 OpenWrt 原生 `ucode` 实现（内置纯 `ucode` SHA-1 / SHA-256 / HMAC 签名，无需 `openssl-util` / `jsonfilter`，除 LuCI 自带组件外仅依赖 `curl`）
   - 腾讯云：TC3-HMAC-SHA256（API 3.0，DNSPod 服务）— 适用于 CAM API 密钥
   - DNSPod 旧版：Token 认证（`dnsapi.cn`）— 适用于旧版 DNSPod Token，无签名，自动识别
   - 阿里云：HMAC-SHA1（Alidns 2015-01-09）
@@ -20,7 +20,7 @@ OpenWrt/ImmortalWrt 腾讯云 (DNSPod / DNSPod Token)、阿里云 (Alidns) 及 C
 
 | OpenWrt 版本 | LuCI 界面 | 后端脚本 | 说明 |
 |---|---|---|---|
-| 19.07 及之前 | ❌ | ✅ | 前端依赖 LuCI JS 框架（21.02 引入），不支持旧版 Lua MVC |
+| 19.07 及之前 | ❌ | ❌ | 前端依赖 LuCI JS 框架（21.02 引入），后端依赖 `ucode`（22.03+） |
 | **23.05 ~ 25.12** | ✅ | ✅ | 完全兼容 |
 
 ## 编译方法（OpenWrt SDK / Buildroot）
@@ -38,7 +38,7 @@ OpenWrt/ImmortalWrt 腾讯云 (DNSPod / DNSPod Token)、阿里云 (Alidns) 及 C
 - 通过 URL 获取 IP 时，仅支持 `http://` 和 `https://`。
 - AAAA / A+AAAA（IPv6）记录：IP 来源为"网络接口"时，IPv6 接口请填承载公网 IPv6 的接口
   （默认 `wan6`）；若接口取不到地址，可改用 URL 来源（默认分别查询 `4.ipw.cn` 与 `6.ipw.cn`）
-- 最多添加 5 个 DDNS 服务（前端与后端均限制）
+- 最多添加 10 个 DDNS 服务（前端与后端均限制）
 - IP 未变化时输出 `[INFO] ... IP unchanged` 日志，不执行更新
   （仍会查询远端记录以保持一致性；Cloudflare 同时比对代理状态，开关变更会触发更新）
 

@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-cddns
 PKG_VERSION:=1.0.2
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_PO_VERSION:=$(PKG_VERSION)-r$(PKG_RELEASE)
 
 PKG_LICENSE:=GPL-3.0-or-later
@@ -10,8 +10,8 @@ PKG_MAINTAINER:=CDDNS
 
 LUCI_TITLE:=CDDNS - Tencent Cloud, Alibaba Cloud & Cloudflare DDNS client
 LUCI_DESCRIPTION:=Lightweight DDNS client for Tencent Cloud (DNSPod), Alibaba Cloud (Alidns), and Cloudflare. \
-	Pure JS LuCI frontend, shell backend.
-LUCI_DEPENDS:=+curl +openssl-util +jsonfilter
+	Pure JS LuCI frontend, ucode backend.
+LUCI_DEPENDS:=+luci-base +curl
 LUCI_PKGARCH:=all
 
 define Package/$(PKG_NAME)/conffiles

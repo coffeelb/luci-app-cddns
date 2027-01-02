@@ -1,720 +1,738 @@
-#!/bin/sh
-# CDDNS core updater: Tencent Cloud (DNSPod) + Alibaba Cloud (Alidns) + Cloudflare
-# POSIX/ash only, no bashisms.
+#!/usr/bin/ucode
+// CDDNS core updater: Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), and Cloudflare.
+// Compatible with OpenWrt 23.05 ~ 25.12 ucode (no openssl-util / jsonfilter required).
+'use strict';
 
-. /lib/functions.sh
-. /lib/functions/network.sh
+const fs = require('fs');
 
-CFG=cddns
-STATE_DIR=/var/run/cddns
-LOG_FILE=/var/log/cddns.log
-CRON_FILE=/etc/crontabs/root
-LOG_LINES=200
-MAX_SERVICES=5
-SERVICE_COUNT=0
-LOCK_DIR="$STATE_DIR/lock"
-NL='
-'
-TAB=$(printf '\t')
+const CFG = 'cddns';
+const CFG_FILE = '/etc/config/cddns';
+const STATE_DIR = '/var/run/cddns';
+const LOCK_DIR = STATE_DIR + '/lock';
+const LOG_FILE = '/var/log/cddns.log';
+const CRON_FILE = '/etc/crontabs/root';
+const CRON_INIT = '/etc/init.d/cron';
+const MAX_SERVICES = 10;
+const MASK32 = 0xffffffff;
 
-mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null
-# keep plaintext credentials out of other local users' reach (uci rewrites this on save)
-chmod 600 /etc/config/cddns 2>/dev/null
-trap 'rm -f "$STATE_DIR/tmp.$$."*; unlock' EXIT INT TERM
+const SHA256_K = [
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+];
 
-log() {
-	local lvl="$1"; shift
-	printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$lvl" "$*" >> "$LOG_FILE"
+let log_lines = 200;
+let tmp_seq = 0;
+let my_pid = fs.readlink('/proc/self') || ('' + time());
+let net_dump = null;
+let net_dump_loaded = false;
+
+// ---- Pure-ucode crypto & encoding (FIPS 180-4 / RFC 2104 / RFC 3986) ----
+
+function to_bytes(v) {
+	if (type(v) == 'array') return slice(v, 0);
+	let s = (v == null) ? '' : '' + v, out = [];
+	for (let i = 0; i < length(s); i++) push(out, ord(s, i));
+	return out;
 }
 
-trim_log() {
-	[ -f "$LOG_FILE" ] || return 0
-	local cnt
-	cnt=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
-	if [ "$cnt" -gt "$LOG_LINES" ] 2>/dev/null; then
-		tail -n "$LOG_LINES" "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
-	fi
+function bytes_to_hex(v) {
+	let out = [];
+	for (let x in to_bytes(v)) push(out, sprintf('%02x', x & 0xff));
+	return join('', out);
 }
 
-# RFC3986 percent-encode each line of stdin (one awk pass per batch)
-urlencode_lines() {
-	awk 'BEGIN {
-		for (i = 0; i < 256; i++) o[sprintf("%c", i)] = i
-	}
-	{
-		n = length($0); r = ""
-		for (i = 1; i <= n; i++) {
-			c = substr($0, i, 1)
-			if (c ~ /^[A-Za-z0-9._~-]$/) r = r c
-			else r = r sprintf("%%%02X", o[c])
+// Pad message per FIPS 180-4 and unpack into big-endian 32-bit words (16 words/block)
+function sha_words(msg) {
+	let b = to_bytes(msg), bit = length(b) * 8;
+	push(b, 0x80);
+	while ((length(b) % 64) != 56) push(b, 0);
+	let hi = (bit >> 32) & MASK32, lo = bit & MASK32;
+	push(b, (hi >> 24) & 0xff, (hi >> 16) & 0xff, (hi >> 8) & 0xff, hi & 0xff,
+		(lo >> 24) & 0xff, (lo >> 16) & 0xff, (lo >> 8) & 0xff, lo & 0xff);
+	let words = [];
+	for (let i = 0; i < length(b); i += 4)
+		push(words, ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) & MASK32);
+	return words;
+}
+
+function words_to_bytes(words) {
+	let out = [];
+	for (let w in words)
+		push(out, (w >> 24) & 0xff, (w >> 16) & 0xff, (w >> 8) & 0xff, w & 0xff);
+	return out;
+}
+
+function rotr32(x, n) { x &= MASK32; return ((x >> n) | ((x << (32 - n)) & MASK32)) & MASK32; }
+function rotl32(x, n) { x &= MASK32; return (((x << n) & MASK32) | (x >> (32 - n))) & MASK32; }
+
+function sha256_bytes(msg) {
+	let blk = sha_words(msg), w = [];
+	let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+	let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+
+	for (let off = 0; off < length(blk); off += 16) {
+		for (let i = 0; i < 16; i++) w[i] = blk[off + i];
+		for (let i = 16; i < 64; i++) {
+			let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ ((w[i - 15] & MASK32) >> 3);
+			let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ ((w[i - 2] & MASK32) >> 10);
+			w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & MASK32;
 		}
-		print r
-	}'
-}
-
-urlencode() { printf '%s\n' "$1" | urlencode_lines; }
-
-# byte->hex via awk (od is not enabled in stock OpenWrt busybox)
-hex_of() {
-	printf '%s' "$1" | awk 'BEGIN {
-		for (i = 0; i < 256; i++) h[sprintf("%c", i)] = sprintf("%02X", i)
+		let a = h0, bv = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+		for (let i = 0; i < 64; i++) {
+			let t1 = (h + (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) +
+				((e & f) ^ ((~e & MASK32) & g)) + SHA256_K[i] + w[i]) & MASK32;
+			let t2 = ((rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) +
+				((a & bv) ^ (a & c) ^ (bv & c))) & MASK32;
+			h = g; g = f; f = e; e = (d + t1) & MASK32;
+			d = c; c = bv; bv = a; a = (t1 + t2) & MASK32;
+		}
+		h0 = (h0 + a) & MASK32; h1 = (h1 + bv) & MASK32; h2 = (h2 + c) & MASK32; h3 = (h3 + d) & MASK32;
+		h4 = (h4 + e) & MASK32; h5 = (h5 + f) & MASK32; h6 = (h6 + g) & MASK32; h7 = (h7 + h) & MASK32;
 	}
-	{
-		for (i = 1; i <= length($0); i++) printf "%s", h[substr($0, i, 1)]
-	}'
-}
-sha256_hex()      { printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'; }
-hmac_sha256_hex()  { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt hexkey:"$1" | awk '{print $NF}'; }
-
-# JSON string escaping for payload values
-json_escape() {
-	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n\r\t\b\f' '     '
+	return words_to_bytes([ h0, h1, h2, h3, h4, h5, h6, h7 ]);
 }
 
-# crude IP pre-check per record type; the provider API is the real validator
-validate_ip() { # ip rtype -> 0 ok
-	local ip="$1" rtype="$2"
-	if [ "$rtype" = "AAAA" ]; then
-		case "$ip" in
-		*:*:*) : ;;
-		*) return 1 ;;
-		esac
-		[ "${#ip}" -le 45 ] || return 1
-		echo "$ip" | grep -Eq '^[0-9a-fA-F:]+$'
-	else
-		echo "$ip" | grep -Eq '^((25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})$'
-	fi
-}
-
-# simple single-instance lock (mkdir-based, POSIX-safe)
-lock() {
-	local pid
-	while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-		pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-		# reclaim the lock when the previous owner is gone
-		if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-			rm -rf "$LOCK_DIR"
-			continue
-		fi
-		sleep 1
-	done
-	echo $$ > "$LOCK_DIR/pid"
-}
-
-unlock() {
-	[ -f "$LOCK_DIR/pid" ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK_DIR"
-}
-
-get_ip() {
-	local src="$1" iface="$2" url="$3" custom="$4" v6="$5" ip=""
-
-	case "$src" in
-	custom)
-		ip="$custom"
-		;;
-	url)
-		case "$url" in
-		http://*|https://*) ;;
-		*) return 1 ;;
-		esac
-		if [ "$v6" = "1" ]; then
-			ip=$(curl -6 -q -fgsS -m 20 --proto "=http,https" -- "$url" 2>/dev/null | \
-				grep -oE '([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}' | head -n1)
-		else
-			ip=$(curl -4 -q -fgsS -m 20 --proto "=http,https" -- "$url" 2>/dev/null | \
-				grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n1)
-		fi
-		;;
-	*)
-		if [ "$v6" = "1" ]; then
-			network_get_ipaddr6 ip "$iface" 2>/dev/null
-			# ignore link-local / ULA addresses reported by netifd
-			case "$ip" in
-			fe80:*|fec0:*|fd*|fc*) ip="" ;;
-			esac
-		else
-			network_get_ipaddr ip "$iface" 2>/dev/null
-		fi
-		;;
-	esac
-	echo "$ip"
-}
-
-# pick_record resp path id_field line_field value_field want_line
-# prints "rid<TAB>cur<TAB>rec_line<TAB>found"; rid is only set when a record
-# matches want_line exactly, found=1 when at least one record exists
-pick_record() {
-	local resp="$1" path="$2" idf="$3" linef="$4" valf="$5" want="$6"
-	local i=0 rid="" cur="" rec_line="" found=0 item rid_i line_i val_i
-	while :; do
-		# terminate on the array element itself, never on a missing field
-		item=$(jsonfilter -s "$resp" -e "${path}[$i]" 2>/dev/null)
-		[ -z "$item" ] && break
-		found=1
-		rid_i=$(jsonfilter -s "$item" -e "@.$idf" 2>/dev/null)
-		line_i=$(jsonfilter -s "$item" -e "@.$linef" 2>/dev/null)
-		val_i=$(jsonfilter -s "$item" -e "@.$valf" 2>/dev/null)
-		if [ "$line_i" = "$want" ]; then
-			rid=$rid_i; cur=$val_i; rec_line=$line_i
-			break
-		fi
-		i=$((i + 1))
-	done
-	printf '%s\t%s\t%s\t%s\n' "$rid" "$cur" "$rec_line" "$found"
-}
-
-split_record() {
-	local rest
-	rid=${1%%"$TAB"*}
-	rest=${1#*"$TAB"}
-	cur=${rest%%"$TAB"*}
-	rest=${rest#*"$TAB"}
-	rec_line=${rest%%"$TAB"*}
-	rest=${rest#*"$TAB"}
-	found=${rest%%"$TAB"*}
-}
-
-tc3_call() { # sid skey host service action payload
-	local sid="$1" skey="$2" host="$3" service="$4" action="$5" payload="$6"
-	local ts date hashed_payload action_lc canon_headers signed_headers canon_req hashed_canon
-	local cscope sts kdate kservice ksigning signature authz
-
-	ts=$(date -u +%s)
-	date=$(date -u -d "@$ts" +%Y-%m-%d 2>/dev/null || date -u +%Y-%m-%d)
-	hashed_payload=$(sha256_hex "$payload")
-	action_lc=$(echo "$action" | tr 'A-Z' 'a-z')
-
-	signed_headers="content-type;host;x-tc-action"
-	canon_headers="content-type:application/json${NL}host:$host${NL}x-tc-action:$action_lc${NL}"
-	canon_req="POST${NL}/${NL}${NL}${canon_headers}${NL}${signed_headers}${NL}${hashed_payload}"
-	hashed_canon=$(printf '%s' "$canon_req" | openssl dgst -sha256 | awk '{print $NF}')
-
-	cscope="$date/$service/tc3_request"
-	sts="TC3-HMAC-SHA256${NL}${ts}${NL}${cscope}${NL}${hashed_canon}"
-
-	kdate=$(hmac_sha256_hex "$(hex_of "TC3$skey")" "$date")
-	kservice=$(hmac_sha256_hex "$kdate" "$service")
-	ksigning=$(hmac_sha256_hex "$kservice" "tc3_request")
-	signature=$(hmac_sha256_hex "$ksigning" "$sts")
-
-	authz="TC3-HMAC-SHA256 Credential=$sid/$cscope, SignedHeaders=$signed_headers, Signature=$signature"
-
-	curl -sS -m 20 -X POST "https://$host" \
-		-H "Authorization: $authz" \
-		-H "Content-Type: application/json" \
-		-H "Host: $host" \
-		-H "X-TC-Action: $action" \
-		-H "X-TC-Timestamp: $ts" \
-		-H "X-TC-Version: 2021-03-23" \
-		-d "$payload" 2>/dev/null
-}
-
-tencent_update() { # sid skey domain sub rtype ip
-	local sid="$1" skey="$2" domain="$3" sub="$4" rtype="$5" ip="$6"
-	local host="dnspod.tencentcloudapi.com" service="dnspod"
-	local payload resp rid cur rec_line found ecode emsg count
-	local edomain esub eip
-
-	# DNSPod treats an empty subdomain as the root "@" record
-	[ -z "$sub" ] && sub="@"
-	edomain=$(json_escape "$domain")
-	esub=$(json_escape "$sub")
-	eip=$(json_escape "$ip")
-
-	payload="{\"Domain\":\"$edomain\",\"SubDomain\":\"$esub\",\"RecordType\":\"$rtype\",\"Limit\":100}"
-	resp=$(tc3_call "$sid" "$skey" "$host" "$service" "DescribeRecordList" "$payload")
-	if [ -z "$resp" ]; then
-		log ERROR "[Tencent][$sub.$domain] no response from API (network error)"
-		return 1
-	fi
-
-	ecode=$(jsonfilter -s "$resp" -e '@.Response.Error.Code' 2>/dev/null)
-	case "$ecode" in
-	ResourceNotFound.NoDataOfRecord)
-		rid=""; found=0
-		;;
-	'')
-		count=$(jsonfilter -s "$resp" -e '@.Response.RecordCountInfo.ListCount' 2>/dev/null)
-		case "$count" in
-		''|*[!0-9]*) log ERROR "[Tencent][$sub.$domain] invalid record list response"; return 1 ;;
-		esac
-		split_record "$(pick_record "$resp" "@.Response.RecordList" RecordId Line Value "默认")"
-		if [ "$count" -ne 0 ] && [ "$found" = "0" ]; then
-			log ERROR "[Tencent][$sub.$domain] invalid record list response"
-			return 1
-		fi
-		;;
-	*)
-		emsg=$(jsonfilter -s "$resp" -e '@.Response.Error.Message' 2>/dev/null)
-		log ERROR "[Tencent][$sub.$domain] describe failed: $ecode $emsg"
-		return 1
-		;;
-	esac
-
-	# never silently pick a record on another line; report instead
-	if [ -z "$rid" ] && [ "$found" = "1" ]; then
-		log ERROR "[Tencent][$sub.$domain] records exist but none on line 默认, update skipped"
-		return 1
-	fi
-
-	if [ -n "$rid" ]; then
-		if [ "$cur" = "$ip" ]; then
-			log INFO "[Tencent][$sub.$domain] IP unchanged ($ip)"
-			return 0
-		fi
-		[ -n "$rec_line" ] || rec_line="默认"
-		payload="{\"Domain\":\"$edomain\",\"SubDomain\":\"$esub\",\"RecordId\":$rid,\"RecordType\":\"$rtype\",\"RecordLine\":\"$(json_escape "$rec_line")\",\"Value\":\"$eip\"}"
-		resp=$(tc3_call "$sid" "$skey" "$host" "$service" "ModifyRecord" "$payload")
-	else
-		payload="{\"Domain\":\"$edomain\",\"SubDomain\":\"$esub\",\"RecordType\":\"$rtype\",\"RecordLine\":\"默认\",\"Value\":\"$eip\"}"
-		resp=$(tc3_call "$sid" "$skey" "$host" "$service" "CreateRecord" "$payload")
-	fi
-
-	if [ -z "$resp" ]; then
-		log ERROR "[Tencent][$sub.$domain] no response from API (network error)"
-		return 1
-	fi
-	ecode=$(jsonfilter -s "$resp" -e '@.Response.Error.Code' 2>/dev/null)
-	if [ -n "$ecode" ]; then
-		emsg=$(jsonfilter -s "$resp" -e '@.Response.Error.Message' 2>/dev/null)
-		log ERROR "[Tencent][$sub.$domain] update failed: $ecode $emsg"
-		return 1
-	fi
-	log INFO "[Tencent][$sub.$domain] updated to $ip"
-	return 0
-}
-
-# POST helper keeps the login token out of any process's argv
-dnspod_post() { # url "k v" ...
-	local url="$1"; shift
-	local body tmp kv k v first
-	body="$STATE_DIR/tmp.$$.body"
-	tmp="$STATE_DIR/tmp.$$.kv"
-	: > "$body"
-	: > "$tmp"
-	chmod 600 "$body" "$tmp"
-
-	# one awk pass encodes all pairs; the raw token only flows through pipes
-	for kv in "$@"; do
-		printf '%s\n' "${kv%% *}"
-		printf '%s\n' "${kv#* }"
-	done | urlencode_lines > "$tmp"
-
-	first=1
-	while IFS= read -r k && IFS= read -r v; do
-		[ "$first" = "1" ] || printf '&' >> "$body"
-		first=0
-		printf '%s=%s' "$k" "$v" >> "$body"
-	done < "$tmp"
-	rm -f "$tmp"
-
-	curl -sS -m 20 -X POST "$url" \
-		-H 'Content-Type: application/x-www-form-urlencoded' \
-		--data @"$body" 2>/dev/null
-	rm -f "$body"
-}
-
-dnspod_token_update() { # id token domain sub rtype ip
-	local id="$1" token="$2" domain="$3" sub="$4" rtype="$5" ip="$6"
-	local resp code msg rid cur rec_line found
-
-	[ -z "$sub" ] && sub="@"
-
-	resp=$(dnspod_post "https://dnsapi.cn/Record.List" \
-		"login_token $id,$token" "format json" \
-		"domain $domain" "sub_domain $sub" \
-		"record_type $rtype" "offset 0" "length 100")
-
-	if [ -z "$resp" ]; then
-		log ERROR "[DNSPod][$sub.$domain] no response from API (network error)"
-		return 1
-	fi
-
-	code=$(jsonfilter -s "$resp" -e '@.status.code' 2>/dev/null)
-	if [ "$code" != "1" ]; then
-		msg=$(jsonfilter -s "$resp" -e '@.status.message' 2>/dev/null)
-		log ERROR "[DNSPod][$sub.$domain] describe failed: $code $msg"
-		return 1
-	fi
-
-	split_record "$(pick_record "$resp" "@.records" id line value "默认")"
-
-	# never silently pick a record on another line; report instead
-	if [ -z "$rid" ] && [ "$found" = "1" ]; then
-		log ERROR "[DNSPod][$sub.$domain] records exist but none on line 默认, update skipped"
-		return 1
-	fi
-
-	if [ -n "$rid" ]; then
-		if [ "$cur" = "$ip" ]; then
-			log INFO "[DNSPod][$sub.$domain] IP unchanged ($ip)"
-			return 0
-		fi
-		[ -n "$rec_line" ] || rec_line="默认"
-		resp=$(dnspod_post "https://dnsapi.cn/Record.Modify" \
-			"login_token $id,$token" "format json" \
-			"domain $domain" "record_id $rid" "sub_domain $sub" \
-			"record_type $rtype" "record_line $rec_line" "value $ip")
-	else
-		resp=$(dnspod_post "https://dnsapi.cn/Record.Create" \
-			"login_token $id,$token" "format json" \
-			"domain $domain" "sub_domain $sub" \
-			"record_type $rtype" "record_line 默认" "value $ip")
-	fi
-
-	if [ -z "$resp" ]; then
-		log ERROR "[DNSPod][$sub.$domain] no response from API (network error)"
-		return 1
-	fi
-	code=$(jsonfilter -s "$resp" -e '@.status.code' 2>/dev/null)
-	if [ "$code" != "1" ]; then
-		msg=$(jsonfilter -s "$resp" -e '@.status.message' 2>/dev/null)
-		log ERROR "[DNSPod][$sub.$domain] update failed: $code $msg"
-		return 1
-	fi
-
-	log INFO "[DNSPod][$sub.$domain] updated to $ip"
-	return 0
-}
-
-aliyun_call() { # ak sk action "K V" "K V" ...
-	local ak="$1" sk="$2" action="$3"; shift 3
-	local ts nonce tmp qs sts sig esig k v
-
-	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-	nonce=$(openssl rand -hex 16 2>/dev/null)
-	tmp="$STATE_DIR/tmp.$$.kv"
-
-	{
-		echo "AccessKeyId $ak"
-		echo "Action $action"
-		echo "Format JSON"
-		echo "SignatureMethod HMAC-SHA1"
-		echo "SignatureNonce $nonce"
-		echo "SignatureVersion 1.0"
-		echo "Timestamp $ts"
-		echo "Version 2015-01-09"
-		for kv in "$@"; do echo "$kv"; done
-	} | while IFS=' ' read -r k v; do
-		[ -n "$k" ] && { printf '%s\n' "$k"; printf '%s\n' "$v"; }
-	done | urlencode_lines | awk 'NR % 2 { k = $0; next } { print k, $0 }' | sort -k1,1 > "$tmp"
-
-	qs=$(awk '{printf "%s%s=%s", (NR>1?"&":""), $1, $2}' "$tmp")
-	rm -f "$tmp"
-
-	sts="GET&$(urlencode "/")&$(urlencode "$qs")"
-	sig=$(printf '%s' "$sts" | openssl dgst -sha1 -hmac "${sk}&" -binary | openssl base64 -A)
-	esig=$(urlencode "$sig")
-
-	curl -sS -m 20 "https://alidns.aliyuncs.com/?${qs}&Signature=${esig}" 2>/dev/null
-}
-
-aliyun_update() { # ak sk domain sub rtype ip
-	local ak="$1" sk="$2" domain="$3" sub="$4" rtype="$5" ip="$6"
-	local full resp code msg rid cur rec_line found
-
-	# root "@" records use the bare domain for the query and "@" for RR
-	if [ -z "$sub" ] || [ "$sub" = "@" ]; then
-		sub="@"
-		full="$domain"
-	else
-		full="$sub.$domain"
-	fi
-
-	resp=$(aliyun_call "$ak" "$sk" "DescribeSubDomainRecords" "SubDomain $full" "Type $rtype" "PageSize 100")
-	if [ -z "$resp" ]; then
-		log ERROR "[Aliyun][$full] no response from API (network error)"
-		return 1
-	fi
-	code=$(jsonfilter -s "$resp" -e '@.Code' 2>/dev/null)
-	if [ -n "$code" ]; then
-		msg=$(jsonfilter -s "$resp" -e '@.Message' 2>/dev/null)
-		log ERROR "[Aliyun][$full] describe failed: $code $msg"
-		return 1
-	fi
-
-	split_record "$(pick_record "$resp" "@.DomainRecords.Record" RecordId Line Value "default")"
-
-	# never silently pick a record on another line; report instead
-	if [ -z "$rid" ] && [ "$found" = "1" ]; then
-		log ERROR "[Aliyun][$full] records exist but none on line default, update skipped"
-		return 1
-	fi
-
-	if [ -n "$rid" ]; then
-		if [ "$cur" = "$ip" ]; then
-			log INFO "[Aliyun][$full] IP unchanged ($ip)"
-			return 0
-		fi
-		resp=$(aliyun_call "$ak" "$sk" "UpdateDomainRecord" "RecordId $rid" "RR $sub" "Type $rtype" "Value $ip")
-	else
-		resp=$(aliyun_call "$ak" "$sk" "AddDomainRecord" "DomainName $domain" "RR $sub" "Type $rtype" "Value $ip")
-	fi
-
-	if [ -z "$resp" ]; then
-		log ERROR "[Aliyun][$full] no response from API (network error)"
-		return 1
-	fi
-	code=$(jsonfilter -s "$resp" -e '@.Code' 2>/dev/null)
-	if [ -n "$code" ]; then
-		msg=$(jsonfilter -s "$resp" -e '@.Message' 2>/dev/null)
-		log ERROR "[Aliyun][$full] update failed: $code $msg"
-		return 1
-	fi
-	log INFO "[Aliyun][$full] updated to $ip"
-	return 0
-}
-
-# Cloudflare API v4 request helper; sets CF_RESP and logs network/API errors
-cf_req() { # hdr full stage method url [payload]
-	local hdr="$1" full="$2" stage="$3" method="$4" url="$5" payload="$6"
-	local success code msg
-
-	if [ -n "$payload" ]; then
-		CF_RESP=$(curl -sS -m 20 -X "$method" "$url" -H @"$hdr" -d "$payload" 2>/dev/null)
-	else
-		CF_RESP=$(curl -sS -m 20 -X "$method" "$url" -H @"$hdr" 2>/dev/null)
-	fi
-	if [ -z "$CF_RESP" ]; then
-		log ERROR "[Cloudflare][$full] no response from API (network error)"
-		return 1
-	fi
-	success=$(jsonfilter -s "$CF_RESP" -e '@.success' 2>/dev/null)
-	if [ "$success" != "true" ]; then
-		code=$(jsonfilter -s "$CF_RESP" -e '@.errors[0].code' 2>/dev/null)
-		msg=$(jsonfilter -s "$CF_RESP" -e '@.errors[0].message' 2>/dev/null)
-		[ -n "$code" ] && msg="${code}${msg:+ $msg}"
-		log ERROR "[Cloudflare][$full] $stage failed: ${msg:-unknown error}"
-		return 1
-	fi
-	return 0
-}
-
-cloudflare_update() { # token domain sub rtype ip proxied
-	local token="$1" domain="$2" sub="$3" rtype="$4" ip="$5" proxied="$6"
-	local api="https://api.cloudflare.com/client/v4" hdr="$STATE_DIR/tmp.$$.hdr"
-	local full zone_id rid cur rec_line found cur_proxied want_proxied payload efull eip rc=1
-
-	if [ -z "$sub" ] || [ "$sub" = "@" ]; then
-		full="$domain"
-	else
-		full="$sub.$domain"
-	fi
-
-	want_proxied="false"
-	[ "$proxied" = "1" ] && want_proxied="true"
-
-	# write auth header file once to keep token out of argv
-	: > "$hdr"
-	chmod 600 "$hdr"
-	printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$token" >> "$hdr"
-
-	if ! cf_req "$hdr" "$full" "zone lookup" GET "$api/zones?name=$(urlencode "$domain")&per_page=50"; then
-		rm -f "$hdr"; return 1
-	fi
-	split_record "$(pick_record "$CF_RESP" "@.result" id status name "active")"
-	zone_id="${rid:-$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)}"
-	if [ -z "$zone_id" ]; then
-		log ERROR "[Cloudflare][$full] zone not found for domain $domain"
-		rm -f "$hdr"; return 1
-	fi
-
-	if ! cf_req "$hdr" "$full" "describe" GET "$api/zones/$zone_id/dns_records?type=$rtype&name=$(urlencode "$full")&per_page=100"; then
-		rm -f "$hdr"; return 1
-	fi
-
-	rid=$(jsonfilter -s "$CF_RESP" -e '@.result[0].id' 2>/dev/null)
-	cur=$(jsonfilter -s "$CF_RESP" -e '@.result[0].content' 2>/dev/null)
-	cur_proxied=$(jsonfilter -s "$CF_RESP" -e '@.result[0].proxied' 2>/dev/null)
-
-	efull=$(json_escape "$full")
-	eip=$(json_escape "$ip")
-
-	if [ -n "$rid" ]; then
-		if [ "$cur" = "$ip" ] && [ "$cur_proxied" = "$want_proxied" ]; then
-			log INFO "[Cloudflare][$full] IP unchanged ($ip, proxied=$want_proxied)"
-			rm -f "$hdr"; return 0
-		fi
-		payload="{\"type\":\"$rtype\",\"name\":\"$efull\",\"content\":\"$eip\",\"proxied\":$want_proxied}"
-		cf_req "$hdr" "$full" "update" PATCH "$api/zones/$zone_id/dns_records/$rid" "$payload" && rc=0
-	else
-		payload="{\"type\":\"$rtype\",\"name\":\"$efull\",\"content\":\"$eip\",\"ttl\":1,\"proxied\":$want_proxied}"
-		cf_req "$hdr" "$full" "update" POST "$api/zones/$zone_id/dns_records" "$payload" && rc=0
-	fi
-
-	rm -f "$hdr"
-	[ "$rc" = "0" ] && log INFO "[Cloudflare][$full] updated to $ip (proxied=$want_proxied)"
-	return "$rc"
-}
-
-handle_service() {
-	local sec="$1"
-	local enabled provider domain subdomain record_type ip_source iface iface6 ip_url ip_url6 custom_ip custom_ip6 secret_id secret_key proxied
-	local ip v6 plabel tc_mode fqdn rtypes rtype cur_iface cur_url cur_custom rc=0
-
-	config_get_bool enabled "$sec" enabled 1
-	[ "$enabled" = "1" ] || return 0
-
-	SERVICE_COUNT=$((SERVICE_COUNT + 1))
-	if [ "$SERVICE_COUNT" -gt "$MAX_SERVICES" ]; then
-		log ERROR "[$sec] max services reached ($MAX_SERVICES), skipped"
-		return 0
-	fi
-
-	config_get provider "$sec" provider
-	config_get domain "$sec" domain
-	config_get subdomain "$sec" subdomain
-	config_get record_type "$sec" record_type A
-	config_get ip_source "$sec" ip_source iface
-	config_get iface "$sec" iface wan
-	config_get iface6 "$sec" iface6 wan6
-	config_get ip_url "$sec" ip_url
-	config_get ip_url6 "$sec" ip_url6
-	config_get custom_ip "$sec" custom_ip
-	config_get custom_ip6 "$sec" custom_ip6
-	config_get secret_id "$sec" secret_id
-	config_get secret_key "$sec" secret_key
-	config_get_bool proxied "$sec" proxied 0
-
-	# strip stray whitespace from copy-pasted credentials and custom IPs
-	secret_id=$(printf '%s' "$secret_id" | tr -d ' \t\r\n')
-	secret_key=$(printf '%s' "$secret_key" | tr -d ' \t\r\n')
-	custom_ip=$(printf '%s' "$custom_ip" | tr -d ' \t\r\n')
-	custom_ip6=$(printf '%s' "$custom_ip6" | tr -d ' \t\r\n')
-
-	# provider display label, matching the update-path log tags
-	tc_mode="token"
-	case "$provider:$secret_id" in
-	tencent:AKID*) plabel="Tencent"; tc_mode="cam" ;;
-	tencent:*)     plabel="DNSPod" ;;
-	aliyun:*)      plabel="Aliyun" ;;
-	cloudflare:*)  plabel="Cloudflare" ;;
-	*)             plabel="$provider" ;;
-	esac
-
-	if [ -z "$domain" ] || [ -z "$secret_key" ] || { [ "$provider" != "cloudflare" ] && [ -z "$secret_id" ]; }; then
-		log ERROR "[$plabel] missing required domain/credentials, skipped"
-		return 1
-	fi
-
-	fqdn="${subdomain:-@}.${domain}"
-	rtypes="$record_type"
-	[ "$record_type" = "A+AAAA" ] && rtypes="A AAAA"
-
-	for rtype in $rtypes; do
-		cur_iface="$iface"; cur_url="$ip_url"; cur_custom="$custom_ip"
-		if [ "$record_type" = "A+AAAA" ] && [ "$rtype" = "AAAA" ]; then
-			cur_iface="$iface6"; cur_url="$ip_url6"; cur_custom="$custom_ip6"
-		fi
-		if [ "$ip_source" = "url" ] && [ -z "$cur_url" ]; then
-			[ "$rtype" = "AAAA" ] && cur_url="https://6.ipw.cn" || cur_url="https://4.ipw.cn"
-		fi
-
-		v6=0; [ "$rtype" = "AAAA" ] && v6=1
-		ip=$(get_ip "$ip_source" "$cur_iface" "$cur_url" "$cur_custom" "$v6")
-		if [ -z "$ip" ]; then
-			log ERROR "[$plabel][$fqdn][$rtype] failed to obtain IP address (source=$ip_source iface=$cur_iface)"
-			rc=2; continue
-		fi
-		if ! validate_ip "$ip" "$rtype"; then
-			log ERROR "[$plabel][$fqdn][$rtype] invalid IP ($ip) for record type $rtype"
-			rc=1; continue
-		fi
-
-		case "$provider" in
-		tencent)
-			if [ "$tc_mode" = "cam" ]; then
-				tencent_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1
-			else
-				dnspod_token_update "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1
-			fi
-			;;
-		aliyun)     aliyun_update     "$secret_id" "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" || rc=1 ;;
-		cloudflare) cloudflare_update "$secret_key" "$domain" "$subdomain" "$rtype" "$ip" "$proxied" || rc=1 ;;
-		*) log ERROR "[$plabel][$fqdn] unknown provider: $provider"; return 1 ;;
-		esac
-	done
-	return "$rc"
-}
-
-# run one service and record any failure so do_update can report it
-service_failed=0
-run_service() {
-	handle_service "$1" || service_failed=1
-}
-
-do_update() {
-	local genabled
-	config_load "$CFG"
-	config_get LOG_LINES global log_lines 200
-	case "$LOG_LINES" in
-	''|*[!0-9]*) LOG_LINES=200 ;;
-	esac
-	[ "$LOG_LINES" -lt 10 ] && LOG_LINES=10
-	config_get_bool genabled global enabled 1
-	if [ "$genabled" != "1" ]; then
-		log INFO "global switch disabled, manual update skipped"
-		return 0
-	fi
-	lock
-	SERVICE_COUNT=0
-	service_failed=0
-	config_foreach run_service service
-	trim_log
-	unlock
-	return "$service_failed"
-}
-
-do_clearlog() {
-	: > "$LOG_FILE"
-}
-
-# remove the cddns cron entry (used when the switch is off)
-remove_cron() {
-	sed -i '/usr\/bin\/cddns/d' "$CRON_FILE" 2>/dev/null
-}
-
-# keep the cron entry aligned with the committed update interval
-sync_cron() {
-	local interval cron_expr
-	config_get interval global interval 15
-	case "$interval" in
-	5|10|15|20|30|60) ;;
-	*) interval=15 ;;
-	esac
-	if [ "$interval" = "60" ]; then
-		cron_expr="0 * * * * /usr/bin/cddns guard"
-	else
-		cron_expr="*/$interval * * * * /usr/bin/cddns guard"
-	fi
-	if ! grep -qF "$cron_expr" "$CRON_FILE" 2>/dev/null; then
-		[ -f "$CRON_FILE" ] || { mkdir -p /etc/crontabs; touch "$CRON_FILE"; }
-		remove_cron
-		echo "$cron_expr" >> "$CRON_FILE"
-		[ -x /etc/init.d/cron ] && /etc/init.d/cron restart 2>/dev/null
-	fi
-}
-
-# guard for cron/hotplug triggers: the global switch is the only gate
-do_guard() {
-	config_load "$CFG"
-	config_get_bool genabled global enabled 1
-	# global off: drop the cron entry so no periodic wake-ups remain
-	[ "$genabled" = "1" ] || {
-		remove_cron
-		return 0
+function sha1_bytes(msg) {
+	let blk = sha_words(msg), w = [];
+	let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+
+	for (let off = 0; off < length(blk); off += 16) {
+		for (let i = 0; i < 16; i++) w[i] = blk[off + i];
+		for (let i = 16; i < 80; i++)
+			w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+		let a = h0, bv = h1, c = h2, d = h3, e = h4;
+		for (let i = 0; i < 80; i++) {
+			let f, k;
+			if (i < 20)      { f = (bv & c) | ((~bv & MASK32) & d); k = 0x5a827999; }
+			else if (i < 40) { f = bv ^ c ^ d;                      k = 0x6ed9eba1; }
+			else if (i < 60) { f = (bv & c) | (bv & d) | (c & d);   k = 0x8f1bbcdc; }
+			else             { f = bv ^ c ^ d;                      k = 0xca62c1d6; }
+			let t = (rotl32(a, 5) + f + e + k + w[i]) & MASK32;
+			e = d; d = c; c = rotl32(bv, 30); bv = a; a = t;
+		}
+		h0 = (h0 + a) & MASK32; h1 = (h1 + bv) & MASK32; h2 = (h2 + c) & MASK32;
+		h3 = (h3 + d) & MASK32; h4 = (h4 + e) & MASK32;
 	}
-	sync_cron
-	do_update
+	return words_to_bytes([ h0, h1, h2, h3, h4 ]);
 }
 
-case "$1" in
-update)           do_update ;;
-guard)            do_guard ;;
-sync_cron)        config_load "$CFG"; sync_cron ;;
-start-delayed)    sleep 60; do_guard ;;
-hotplug-delayed)  sleep 10; do_guard ;;
-clearlog)         do_clearlog ;;
-*) echo "usage: $0 {update|guard|sync_cron|start-delayed|hotplug-delayed|clearlog}"; exit 1 ;;
-esac
+function hmac_bytes(hash_fn, key, msg) {
+	let kb = to_bytes(key);
+	if (length(kb) > 64) kb = hash_fn(kb);
+	while (length(kb) < 64) push(kb, 0);
+	let ipad = [], opad = [];
+	for (let i = 0; i < 64; i++) { push(ipad, kb[i] ^ 0x36); push(opad, kb[i] ^ 0x5c); }
+	for (let x in to_bytes(msg)) push(ipad, x);
+	for (let x in hash_fn(ipad)) push(opad, x);
+	return hash_fn(opad);
+}
+
+function hmac_sha1_b64(key, msg) {
+	let out = [];
+	for (let x in hmac_bytes(sha1_bytes, key, msg)) push(out, chr(x & 0xff));
+	return b64enc(join('', out));
+}
+
+function urlencode(v) {
+	let s = (v == null) ? '' : '' + v, out = [];
+	for (let i = 0; i < length(s); i++) {
+		let c = ord(s, i);
+		if ((c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) ||
+		    (c >= 0x30 && c <= 0x39) || c == 0x2d || c == 0x2e || c == 0x5f || c == 0x7e)
+			push(out, chr(c));
+		else
+			push(out, sprintf('%%%02X', c));
+	}
+	return join('', out);
+}
+
+function rand_hex(n) {
+	let f = fs.open('/dev/urandom', 'r');
+	if (f) {
+		let d = f.read(n || 16);
+		f.close();
+		if (d && length(d) == (n || 16)) return bytes_to_hex(d);
+	}
+	let u = fs.readfile('/proc/sys/kernel/random/uuid');
+	return u ? replace(trim(u), /-/g, '') : sprintf('%016x%016x', time(), 0);
+}
+
+// ---- Filesystem, logging, lock & HTTP helpers ----
+
+function ensure_state_dir() {
+	if (!fs.stat(STATE_DIR)) fs.mkdir(STATE_DIR, 0700);
+	fs.chmod(STATE_DIR, 0700);
+	// keep plaintext credentials out of other local users' reach (uci rewrites this on save)
+	if (fs.stat(CFG_FILE)) fs.chmod(CFG_FILE, 0600);
+}
+
+function write_file(path, content, mode) {
+	let perm = (mode == null) ? 0600 : mode;
+	let f = fs.open(path, 'w', perm);
+	if (!f) return false;
+	fs.chmod(path, perm);
+	if (length(content)) f.write(content);
+	f.close();
+	return true;
+}
+
+function read_lines(path) {
+	let data = fs.readfile(path);
+	if (data == null) return null;
+	if (!length(data)) return [];
+	let lines = split(data, '\n');
+	if (length(lines) && lines[length(lines) - 1] == '') pop(lines);
+	return lines;
+}
+
+function log(lvl, msg) {
+	let t = localtime(), f = fs.open(LOG_FILE, 'a', 0644);
+	if (f) {
+		f.write(sprintf('%04d-%02d-%02d %02d:%02d:%02d [%s] %s\n',
+			t.year, t.mon, t.mday, t.hour, t.min, t.sec, lvl, msg));
+		f.close();
+	}
+}
+
+function trim_log() {
+	let lines = read_lines(LOG_FILE);
+	if (!lines || length(lines) <= log_lines) return;
+	let tmp = LOG_FILE + '.tmp';
+	if (write_file(tmp, join('\n', slice(lines, length(lines) - log_lines)) + '\n', 0644))
+		fs.rename(tmp, LOG_FILE);
+}
+
+function json_parse(text) {
+	if (type(text) != 'string' || !length(text)) return null;
+	try { return json(text); } catch (e) { return null; }
+}
+
+function uci_bool(val, def_val) {
+	if (val == null || val == '') return def_val;
+	let s = lc(trim('' + val));
+	if (s == '1' || s == 'on' || s == 'true' || s == 'yes' || s == 'enabled') return true;
+	if (s == '0' || s == 'off' || s == 'false' || s == 'no' || s == 'disabled') return false;
+	return def_val;
+}
+
+function strip_ws(v) { return (v == null) ? '' : replace('' + v, /[ \t\r\n]+/g, ''); }
+function is_pid_alive(pid) { return type(pid) == 'string' && match(pid, /^[0-9]+$/) && fs.stat('/proc/' + pid) != null; }
+
+function cleanup_stale_tmp() {
+	for (let name in (fs.lsdir(STATE_DIR) || [])) {
+		let m = match(name, /^tmp\.([0-9]+)\./);
+		if (m && m[1] != my_pid && !is_pid_alive(m[1]))
+			fs.unlink(STATE_DIR + '/' + name);
+	}
+}
+
+// simple single-instance lock (mkdir-based, atomic and compatible with OpenWrt 23.05+)
+function lock() {
+	ensure_state_dir();
+	while (!fs.mkdir(LOCK_DIR, 0700)) {
+		let pid = trim(fs.readfile(LOCK_DIR + '/pid') || '');
+		let st = !length(pid) ? fs.stat(LOCK_DIR) : null;
+		if ((length(pid) && !is_pid_alive(pid)) || (st && (time() - st.mtime) > 2)) {
+			fs.unlink(LOCK_DIR + '/pid');
+			fs.rmdir(LOCK_DIR);
+			continue;
+		}
+		sleep(1000);
+	}
+	write_file(LOCK_DIR + '/pid', my_pid + '\n', 0600);
+}
+
+function unlock() {
+	if (trim(fs.readfile(LOCK_DIR + '/pid') || '') == my_pid) {
+		fs.unlink(LOCK_DIR + '/pid');
+		fs.rmdir(LOCK_DIR);
+	}
+}
+
+function http_call(req) {
+	ensure_state_dir();
+	let prefix = sprintf('%s/tmp.%s.%d', STATE_DIR, my_pid, ++tmp_seq);
+	let resp_file = prefix + '.resp', tmps = [ resp_file ];
+	let res = null, err = null;
+
+	function run() {
+		if (!write_file(resp_file, '', 0600)) return null;
+		let args = [ 'curl' ];
+		if (req.disable_curlrc) push(args, '-q'); // -q must be the first option
+		if (req.ip_family == 4) push(args, '-4');
+		else if (req.ip_family == 6) push(args, '-6');
+		if (req.fail_on_http) push(args, '-fg');
+		push(args, '-s', '-m', '' + (req.timeout || 20));
+		if (req.proto_http_only) push(args, '--proto', '=http,https');
+		if (req.method) push(args, '-X', req.method);
+
+		if (type(req.headers) == 'array' && length(req.headers)) {
+			let f = prefix + '.hdr'; push(tmps, f);
+			if (!write_file(f, join('\n', req.headers) + '\n', 0600)) return null;
+			push(args, '-H', '@' + f);
+		}
+		if (req.body != null) {
+			let f = prefix + '.body'; push(tmps, f);
+			if (!write_file(f, '' + req.body, 0600)) return null;
+			push(args, '--data-binary', '@' + f);
+		}
+		push(args, '-o', resp_file, '--', req.url);
+		return (system(args) === 0) ? fs.readfile(resp_file) : null;
+	}
+
+	try { res = run(); } catch (e) { err = e; }
+	for (let f in tmps) fs.unlink(f);
+	if (err) die(err);
+	return res;
+}
+
+// ---- IP discovery & validation ----
+
+function validate_ip(ip, rtype) {
+	let arr = (type(ip) == 'string') ? iptoarr(ip) : null;
+	return arr != null && length(arr) == ((rtype == 'AAAA') ? 16 : 4);
+}
+
+function is_global_ipv6(ip) {
+	let a = iptoarr(ip);
+	if (!a || length(a) != 16) return false;
+	// ignore link-local fe80::/10, site-local fec0::/10, ULA fc00::/7, multicast ff00::/8
+	if (a[0] == 0xfe && ((a[1] & 0xc0) == 0x80 || (a[1] & 0xc0) == 0xc0)) return false;
+	if ((a[0] & 0xfe) == 0xfc || a[0] == 0xff) return false;
+	for (let i = 0; i < 15; i++) if (a[i] != 0) return true;
+	return a[15] > 1; // ignore :: and ::1
+}
+
+function get_iface_ip(iface, v6) {
+	if (!net_dump_loaded) {
+		net_dump_loaded = true;
+		let conn = require('ubus').connect();
+		if (conn) {
+			try { net_dump = conn.call('network.interface', 'dump'); } catch (e) {}
+			if (type(conn.disconnect) == 'function') conn.disconnect();
+		}
+	}
+	let entry = null;
+	for (let item in (net_dump && type(net_dump.interface) == 'array' ? net_dump.interface : [])) {
+		if (type(item) == 'object' && item.interface == iface) { entry = item; break; }
+	}
+	if (!entry) return '';
+
+	if (!v6) {
+		let v4 = entry['ipv4-address'];
+		return (type(v4) == 'array' && length(v4) && type(v4[0]) == 'object') ? (v4[0].address || '') : '';
+	}
+
+	let cands = [];
+	for (let a in (type(entry['ipv6-address']) == 'array' ? entry['ipv6-address'] : []))
+		if (type(a) == 'object' && type(a.address) == 'string') push(cands, [ a.address, a.preferred ]);
+	for (let p in (type(entry['ipv6-prefix-assignment']) == 'array' ? entry['ipv6-prefix-assignment'] : [])) {
+		let la = (type(p) == 'object') ? p['local-address'] : null;
+		if (type(la) == 'object' && type(la.address) == 'string') push(cands, [ la.address, p.preferred ]);
+	}
+	// prefer non-deprecated global IPv6 first; fall back to any global IPv6
+	let fallback = '';
+	for (let c in cands) {
+		if (!is_global_ipv6(c[0])) continue;
+		if (c[1] == null || c[1] > 0) return c[0];
+		if (!length(fallback)) fallback = c[0];
+	}
+	return fallback;
+}
+
+function get_ip(src, iface, url, custom, v6) {
+	if (src == 'custom') return custom || '';
+	if (src == 'url') {
+		if (type(url) != 'string' || !match(url, /^https?:\/\//)) return '';
+		let body = http_call({
+			url, ip_family: v6 ? 6 : 4, disable_curlrc: true,
+			fail_on_http: true, proto_http_only: true
+		});
+		if (!body) return '';
+		let m = v6
+			? match(body, /([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}/)
+			: match(body, /([0-9]{1,3}\.){3}[0-9]{1,3}/);
+		return m ? m[0] : '';
+	}
+	return get_iface_ip(iface, v6);
+}
+
+// ---- DNS providers ----
+
+// Search record array for an exact line match; found=true when at least one record exists.
+function pick_record(records, idf, linef, valf, want) {
+	if (type(records) != 'array' || !length(records))
+		return { rid: null, cur: null, rec_line: null, found: false };
+	for (let r in records)
+		if (type(r) == 'object' && r[linef] == want)
+			return { rid: r[idf], cur: r[valf], rec_line: r[linef], found: true };
+	return { rid: null, cur: null, rec_line: null, found: true };
+}
+
+function parse_api(tag, stage, raw, get_err) {
+	if (!raw) { log('ERROR', tag + ' no response from API (network error)'); return null; }
+	let resp = json_parse(raw);
+	if (type(resp) != 'object') { log('ERROR', sprintf('%s %s failed: invalid API response', tag, stage)); return null; }
+	let err = get_err(resp);
+	if (err != null) { log('ERROR', sprintf('%s %s failed: %s', tag, stage, err)); return null; }
+	return resp;
+}
+
+// Shared update/create flow for line-aware providers (Tencent CAM, DNSPod Token, Aliyun)
+function sync_line_record(tag, records, fields, want_line, ip, do_modify, do_create, get_err) {
+	let rec = pick_record(records, fields[0], fields[1], fields[2], want_line);
+	if (rec.rid == null && rec.found) {
+		log('ERROR', sprintf('%s records exist but none on line %s, update skipped', tag, want_line));
+		return false;
+	}
+	if (rec.rid != null && rec.cur == ip) {
+		log('INFO', sprintf('%s IP unchanged (%s)', tag, ip));
+		return true;
+	}
+	let raw = (rec.rid != null) ? do_modify(rec) : do_create();
+	if (!parse_api(tag, 'update', raw, get_err)) return false;
+	log('INFO', sprintf('%s updated to %s', tag, ip));
+	return true;
+}
+
+function tc3_call(sid, skey, host, service, action, payload_obj) {
+	let ts = time(), t = gmtime(ts);
+	let date = sprintf('%04d-%02d-%02d', t.year, t.mon, t.mday);
+	let payload = sprintf('%J', payload_obj);
+	let shdr = 'content-type;host;x-tc-action';
+	let chdr = sprintf('content-type:application/json\nhost:%s\nx-tc-action:%s\n', host, lc(action));
+	let creq = sprintf('POST\n/\n\n%s\n%s\n%s', chdr, shdr, bytes_to_hex(sha256_bytes(payload)));
+	let cscope = sprintf('%s/%s/tc3_request', date, service);
+	let sts = sprintf('TC3-HMAC-SHA256\n%d\n%s\n%s', ts, cscope, bytes_to_hex(sha256_bytes(creq)));
+	let ksig = hmac_bytes(sha256_bytes, hmac_bytes(sha256_bytes, hmac_bytes(sha256_bytes, 'TC3' + skey, date), service), 'tc3_request');
+	let authz = sprintf('TC3-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s',
+		sid, cscope, shdr, bytes_to_hex(hmac_bytes(sha256_bytes, ksig, sts)));
+
+	return http_call({
+		url: 'https://' + host, method: 'POST', body: payload,
+		headers: [
+			'Authorization: ' + authz, 'Content-Type: application/json', 'Host: ' + host,
+			'X-TC-Action: ' + action, 'X-TC-Timestamp: ' + ts, 'X-TC-Version: 2021-03-23'
+		]
+	});
+}
+
+function tc3_err(resp) {
+	let r = resp.Response;
+	if (type(r) != 'object') return 'invalid API response';
+	let e = (type(r.Error) == 'object') ? r.Error : null;
+	return (e && e.Code) ? (e.Code + (e.Message ? ' ' + e.Message : '')) : null;
+}
+
+function tencent_update(sid, skey, domain, sub, rtype, ip) {
+	let host = 'dnspod.tencentcloudapi.com', service = 'dnspod';
+	if (!length(sub)) sub = '@';
+	let tag = sprintf('[Tencent][%s.%s]', sub, domain);
+
+	let raw = tc3_call(sid, skey, host, service, 'DescribeRecordList',
+		{ Domain: domain, SubDomain: sub, RecordType: rtype, Limit: 100 });
+	if (!raw) { log('ERROR', tag + ' no response from API (network error)'); return false; }
+	let resp = json_parse(raw), r = (type(resp) == 'object') ? resp.Response : null;
+	if (type(r) != 'object') { log('ERROR', tag + ' invalid record list response'); return false; }
+
+	let err = (type(r.Error) == 'object') ? r.Error : null;
+	let records = [];
+	if (err && err.Code == 'ResourceNotFound.NoDataOfRecord') {
+		// no existing record
+	} else if (err && err.Code) {
+		log('ERROR', sprintf('%s describe failed: %s %s', tag, err.Code, err.Message || ''));
+		return false;
+	} else {
+		let count = (type(r.RecordCountInfo) == 'object') ? r.RecordCountInfo.ListCount : null;
+		if (type(count) != 'int' || (count != 0 && (type(r.RecordList) != 'array' || !length(r.RecordList)))) {
+			log('ERROR', tag + ' invalid record list response');
+			return false;
+		}
+		records = r.RecordList;
+	}
+
+	return sync_line_record(tag, records, [ 'RecordId', 'Line', 'Value' ], '默认', ip,
+		function(rec) {
+			return tc3_call(sid, skey, host, service, 'ModifyRecord', {
+				Domain: domain, SubDomain: sub, RecordId: int(rec.rid),
+				RecordType: rtype, RecordLine: rec.rec_line || '默认', Value: ip
+			});
+		},
+		function() {
+			return tc3_call(sid, skey, host, service, 'CreateRecord', {
+				Domain: domain, SubDomain: sub, RecordType: rtype, RecordLine: '默认', Value: ip
+			});
+		}, tc3_err);
+}
+
+function dnspod_post(url, params) {
+	let pairs = [];
+	for (let p in params) push(pairs, urlencode(p[0]) + '=' + urlencode(p[1]));
+	return http_call({
+		url, method: 'POST',
+		headers: [ 'Content-Type: application/x-www-form-urlencoded' ],
+		body: join('&', pairs)
+	});
+}
+
+function dnspod_err(resp) {
+	let st = (type(resp.status) == 'object') ? resp.status : null;
+	return (!st || ('' + st.code) != '1') ? ((st && st.code != null ? '' + st.code : '') + (st && st.message ? ' ' + st.message : '')) : null;
+}
+
+function dnspod_token_update(id, token, domain, sub, rtype, ip) {
+	if (!length(sub)) sub = '@';
+	let tag = sprintf('[DNSPod][%s.%s]', sub, domain), lt = id + ',' + token;
+	let base = [ [ 'login_token', lt ], [ 'format', 'json' ], [ 'domain', domain ], [ 'sub_domain', sub ], [ 'record_type', rtype ] ];
+
+	let resp = parse_api(tag, 'describe', dnspod_post('https://dnsapi.cn/Record.List',
+		[ ...base, [ 'offset', '0' ], [ 'length', '100' ] ]), dnspod_err);
+	if (!resp) return false;
+
+	return sync_line_record(tag, resp.records, [ 'id', 'line', 'value' ], '默认', ip,
+		function(rec) {
+			return dnspod_post('https://dnsapi.cn/Record.Modify',
+				[ ...base, [ 'record_id', '' + rec.rid ], [ 'record_line', rec.rec_line || '默认' ], [ 'value', ip ] ]);
+		},
+		function() {
+			return dnspod_post('https://dnsapi.cn/Record.Create',
+				[ ...base, [ 'record_line', '默认' ], [ 'value', ip ] ]);
+		}, dnspod_err);
+}
+
+function aliyun_call(ak, sk, action, extra) {
+	let t = gmtime(time());
+	let params = {
+		AccessKeyId: ak, Action: action, Format: 'JSON',
+		SignatureMethod: 'HMAC-SHA1', SignatureNonce: rand_hex(16), SignatureVersion: '1.0',
+		Timestamp: sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', t.year, t.mon, t.mday, t.hour, t.min, t.sec),
+		Version: '2015-01-09'
+	};
+	for (let k in keys(extra)) params[k] = extra[k];
+
+	let enc = [];
+	for (let k in keys(params)) push(enc, [ urlencode(k), urlencode(params[k]) ]);
+	sort(enc, function(a, b) { return (a[0] < b[0]) ? -1 : (a[0] > b[0] ? 1 : 0); });
+	let parts = [];
+	for (let p in enc) push(parts, p[0] + '=' + p[1]);
+	let qs = join('&', parts);
+	let sig = urlencode(hmac_sha1_b64(sk + '&', 'GET&' + urlencode('/') + '&' + urlencode(qs)));
+	return http_call({ url: 'https://alidns.aliyuncs.com/?' + qs + '&Signature=' + sig });
+}
+
+function aliyun_err(resp) {
+	return resp.Code ? (resp.Code + (resp.Message ? ' ' + resp.Message : '')) : null;
+}
+
+function aliyun_update(ak, sk, domain, sub, rtype, ip) {
+	let full = (!length(sub) || sub == '@') ? (sub = '@', domain) : (sub + '.' + domain);
+	let tag = sprintf('[Aliyun][%s]', full);
+
+	let resp = parse_api(tag, 'describe', aliyun_call(ak, sk, 'DescribeSubDomainRecords',
+		{ SubDomain: full, Type: rtype, PageSize: '100' }), aliyun_err);
+	if (!resp) return false;
+	let recs = (type(resp.DomainRecords) == 'object') ? resp.DomainRecords.Record : null;
+
+	return sync_line_record(tag, recs, [ 'RecordId', 'Line', 'Value' ], 'default', ip,
+		function(rec) { return aliyun_call(ak, sk, 'UpdateDomainRecord', { RecordId: '' + rec.rid, RR: sub, Type: rtype, Value: ip }); },
+		function() { return aliyun_call(ak, sk, 'AddDomainRecord', { DomainName: domain, RR: sub, Type: rtype, Value: ip }); },
+		aliyun_err);
+}
+
+function cf_err(resp) {
+	if (resp.success === true) return null;
+	let e = (type(resp.errors) == 'array' && length(resp.errors) && type(resp.errors[0]) == 'object') ? resp.errors[0] : null;
+	let code = (e && e.code != null) ? ('' + e.code) : '', msg = (e && e.message) ? ('' + e.message) : '';
+	if (length(code)) msg = code + (length(msg) ? ' ' + msg : '');
+	return length(msg) ? msg : 'unknown error';
+}
+
+function cloudflare_update(token, domain, sub, rtype, ip, proxied) {
+	let api = 'https://api.cloudflare.com/client/v4';
+	let full = (!length(sub) || sub == '@') ? domain : (sub + '.' + domain);
+	let tag = sprintf('[Cloudflare][%s]', full), want_p = !!proxied;
+	let hdrs = [ 'Authorization: Bearer ' + token, 'Content-Type: application/json' ];
+
+	let zresp = parse_api(tag, 'zone lookup',
+		http_call({ url: api + '/zones?name=' + urlencode(domain) + '&per_page=50', method: 'GET', headers: hdrs }), cf_err);
+	if (!zresp) return false;
+	let zid = pick_record(zresp.result, 'id', 'status', 'name', 'active').rid;
+	if (!zid && type(zresp.result) == 'array' && length(zresp.result) && type(zresp.result[0]) == 'object')
+		zid = zresp.result[0].id;
+	if (!zid) { log('ERROR', sprintf('%s zone not found for domain %s', tag, domain)); return false; }
+
+	let rresp = parse_api(tag, 'describe',
+		http_call({ url: api + '/zones/' + zid + '/dns_records?type=' + rtype + '&name=' + urlencode(full) + '&per_page=100', method: 'GET', headers: hdrs }), cf_err);
+	if (!rresp) return false;
+	let first = (type(rresp.result) == 'array' && length(rresp.result) && type(rresp.result[0]) == 'object') ? rresp.result[0] : null;
+	let rid = first ? first.id : null, cur = first ? first.content : null, cur_p = first ? (first.proxied === true) : false;
+
+	if (rid && cur == ip && cur_p == want_p) {
+		log('INFO', sprintf('%s IP unchanged (%s, proxied=%s)', tag, ip, want_p ? 'true' : 'false'));
+		return true;
+	}
+	let body = rid
+		? { type: rtype, name: full, content: ip, proxied: want_p }
+		: { type: rtype, name: full, content: ip, ttl: 1, proxied: want_p };
+	let ok = parse_api(tag, 'update', http_call({
+		url: api + '/zones/' + zid + '/dns_records' + (rid ? '/' + rid : ''),
+		method: rid ? 'PATCH' : 'POST', headers: hdrs, body: sprintf('%J', body)
+	}), cf_err) != null;
+	if (ok) log('INFO', sprintf('%s updated to %s (proxied=%s)', tag, ip, want_p ? 'true' : 'false'));
+	return ok;
+}
+
+// ---- Service runner, cron & CLI ----
+
+function handle_service(s, state) {
+	if (!uci_bool(s.enabled, true)) return true;
+	if (++state.count > MAX_SERVICES) {
+		log('ERROR', sprintf('[%s] max services reached (%d), skipped', s['.name'] || 'service', MAX_SERVICES));
+		return true;
+	}
+
+	let provider = s.provider || '', domain = s.domain || '', sub = s.subdomain || '';
+	let record_type = s.record_type || 'A', ip_source = s.ip_source || 'iface';
+	let iface = s.iface || 'wan', iface6 = s.iface6 || 'wan6';
+	let ip_url = s.ip_url || '', ip_url6 = s.ip_url6 || '';
+	let custom_ip = strip_ws(s.custom_ip), custom_ip6 = strip_ws(s.custom_ip6);
+	let sid = strip_ws(s.secret_id), skey = strip_ws(s.secret_key);
+	let proxied = uci_bool(s.proxied, false);
+
+	let tc_mode = 'token', plabel = provider;
+	if (provider == 'tencent') {
+		if (substr(sid, 0, 4) == 'AKID') { plabel = 'Tencent'; tc_mode = 'cam'; }
+		else plabel = 'DNSPod';
+	} else if (provider == 'aliyun') plabel = 'Aliyun';
+	else if (provider == 'cloudflare') plabel = 'Cloudflare';
+
+	if (!length(domain) || !length(skey) || (provider != 'cloudflare' && !length(sid))) {
+		log('ERROR', sprintf('[%s] missing required domain/credentials, skipped', plabel));
+		return false;
+	}
+
+	let fqdn = (length(sub) ? sub : '@') + '.' + domain;
+	let rtypes = (record_type == 'A+AAAA') ? [ 'A', 'AAAA' ] : [ record_type ];
+	let ok = true;
+
+	for (let rtype in rtypes) {
+		let v6 = (rtype == 'AAAA'), dual_v6 = (record_type == 'A+AAAA' && v6);
+		let cur_iface = dual_v6 ? iface6 : iface;
+		let cur_url = dual_v6 ? ip_url6 : ip_url;
+		let cur_custom = dual_v6 ? custom_ip6 : custom_ip;
+		if (ip_source == 'url' && !length(cur_url))
+			cur_url = v6 ? 'https://6.ipw.cn' : 'https://4.ipw.cn';
+
+		let ip = get_ip(ip_source, cur_iface, cur_url, cur_custom, v6);
+		if (!length(ip)) {
+			log('ERROR', sprintf('[%s][%s][%s] failed to obtain IP address (source=%s iface=%s)',
+				plabel, fqdn, rtype, ip_source, cur_iface));
+			ok = false; continue;
+		}
+		if (!validate_ip(ip, rtype)) {
+			log('ERROR', sprintf('[%s][%s][%s] invalid IP (%s) for record type %s', plabel, fqdn, rtype, ip, rtype));
+			ok = false; continue;
+		}
+
+		let res = false;
+		if (provider == 'tencent')
+			res = (tc_mode == 'cam') ? tencent_update(sid, skey, domain, sub, rtype, ip)
+			                         : dnspod_token_update(sid, skey, domain, sub, rtype, ip);
+		else if (provider == 'aliyun')     res = aliyun_update(sid, skey, domain, sub, rtype, ip);
+		else if (provider == 'cloudflare') res = cloudflare_update(skey, domain, sub, rtype, ip, proxied);
+		else { log('ERROR', sprintf('[%s][%s] unknown provider: %s', plabel, fqdn, provider)); return false; }
+		if (!res) ok = false;
+	}
+	return ok;
+}
+
+function load_uci() {
+	let cur = require('uci').cursor();
+	if (cur) cur.load(CFG);
+	return cur;
+}
+
+function do_update() {
+	ensure_state_dir();
+	let cur = load_uci();
+	if (!cur) return 1;
+	let rl = cur.get(CFG, 'global', 'log_lines');
+	let n = (type(rl) == 'string' && match(rl, /^[0-9]+$/)) ? int(rl) : 200;
+	log_lines = (n < 10) ? 10 : n;
+
+	if (!uci_bool(cur.get(CFG, 'global', 'enabled'), true)) {
+		log('INFO', 'global switch disabled, manual update skipped');
+		return 0;
+	}
+
+	lock();
+	let failed = false, err = null;
+	try {
+		cleanup_stale_tmp();
+		net_dump = null; net_dump_loaded = false;
+		let state = { count: 0 };
+		cur.foreach(CFG, 'service', function(s) {
+			if (!handle_service(s, state)) failed = true;
+		});
+		trim_log();
+	} catch (e) {
+		err = e;
+	}
+	unlock();
+	if (err) die(err);
+	return failed ? 1 : 0;
+}
+
+// expr != null: ensure single matching cron entry and restart cron; expr == null: remove entry
+function update_cron(expr) {
+	let lines = read_lines(CRON_FILE);
+	if (expr == null && lines == null) return 0;
+	let has_exact = false, cnt = 0, kept = [];
+	for (let line in (lines || [])) {
+		if (expr != null && line == expr) has_exact = true;
+		if (index(line, '/usr/bin/cddns') >= 0) cnt++;
+		else push(kept, line);
+	}
+	if (expr == null ? cnt == 0 : (has_exact && cnt == 1)) return 0;
+
+	let dir = fs.dirname(CRON_FILE);
+	if (expr != null && dir && !fs.stat(dir)) fs.mkdir(dir, 0755);
+	if (expr != null) push(kept, expr);
+	write_file(CRON_FILE, length(kept) ? join('\n', kept) + '\n' : '', 0600);
+	if (expr != null && fs.access(CRON_INIT, 'x')) system([ CRON_INIT, 'restart' ]);
+	return 0;
+}
+
+function sync_cron(cur) {
+	let c = cur || load_uci();
+	let iv = c ? c.get(CFG, 'global', 'interval') : null;
+	let interval = (iv == '5' || iv == '10' || iv == '15' || iv == '20' || iv == '30' || iv == '60') ? int(iv) : 15;
+	return update_cron((interval == 60) ? '0 * * * * /usr/bin/cddns guard'
+	                                    : sprintf('*/%d * * * * /usr/bin/cddns guard', interval));
+}
+
+function do_guard() {
+	let cur = load_uci();
+	if (!cur) return 1;
+	if (!uci_bool(cur.get(CFG, 'global', 'enabled'), true)) return update_cron(null);
+	sync_cron(cur);
+	return do_update();
+}
+
+let cmd = length(ARGV) ? ARGV[0] : '';
+if (cmd == 'update')                exit(do_update());
+else if (cmd == 'guard')            exit(do_guard());
+else if (cmd == 'sync_cron')        exit(sync_cron(null));
+else if (cmd == 'start-delayed')  { sleep(60000); exit(do_guard()); }
+else if (cmd == 'hotplug-delayed'){ sleep(10000); exit(do_guard()); }
+else if (cmd == 'clearlog')       { write_file(LOG_FILE, '', 0644); exit(0); }
+else {
+	printf('usage: /usr/bin/cddns {update|guard|sync_cron|start-delayed|hotplug-delayed|clearlog}\n');
+	exit(1);
+}

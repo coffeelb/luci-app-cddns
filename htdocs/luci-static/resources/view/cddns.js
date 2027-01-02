@@ -117,7 +117,7 @@ return view.extend({
 		};
 
 		// cap the number of DDNS services the UI allows
-		var maxServices = 5;
+		var maxServices = 10;
 		var origHandleAdd = s.handleAdd;
 		s.handleAdd = function (ev) {
 			if (this.cfgsections().length >= maxServices) {
