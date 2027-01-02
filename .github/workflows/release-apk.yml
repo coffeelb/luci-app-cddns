@@ -100,13 +100,13 @@ jobs:
       - name: Build LuCI APK packages
         run: |
           cd "${{ steps.sdk.outputs.dir }}"
+          ln -sfn "${GITHUB_WORKSPACE}" package/luci-app-cddns
           if [ ! -x staging_dir/hostpkg/bin/po2lmo ]; then
             ./scripts/feeds update luci
             ./scripts/feeds install luci-base
             make defconfig
             make package/feeds/luci/luci-base/host/compile -j"$(nproc)" V=s
           fi
-          ln -sfn "${GITHUB_WORKSPACE}" package/luci-app-cddns
           if [ -x staging_dir/host/bin/ucode ]; then
             staging_dir/host/bin/ucode -c -o /dev/null "${GITHUB_WORKSPACE}/root/usr/bin/cddns"
           fi
@@ -120,7 +120,7 @@ jobs:
             compile V=s
 
           mkdir -p "${GITHUB_WORKSPACE}/dist"
-          find bin/packages -type f \( \
+          find bin -type f \( \
             -name "luci-app-cddns-${{ steps.meta.outputs.version }}.apk" -o \
             -name "luci-i18n-cddns-zh-cn-${{ steps.meta.outputs.version }}.apk" \
           \) -exec cp -v {} "${GITHUB_WORKSPACE}/dist/" \;
