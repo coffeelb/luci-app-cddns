@@ -58,33 +58,62 @@ jobs:
           msgfmt -c -o /dev/null po/zh_Hans/cddns.po
           node --check htdocs/luci-static/resources/view/cddns.js
 
+      - name: Restore OpenWrt SDK cache
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openwrt-sdk
+          key: openwrt-sdk-${{ env.OPENWRT_VERSION }}-${{ env.OPENWRT_TARGET }}
+
       - name: Download and verify OpenWrt SDK
         id: sdk
         run: |
-          base_url="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}"
-          curl_opts=(--connect-timeout 15 --speed-time 30 --speed-limit 10240 --retry 3 --retry-delay 5)
+          rel_path="releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}"
           mkdir -p /tmp/openwrt-sdk
           cd /tmp/openwrt-sdk
-          curl -fsSLO "${curl_opts[@]}" "${base_url}/sha256sums"
-          sdk_tar=$(awk '/openwrt-sdk-.*\.tar\.zst$/ { sub(/^\*/, "", $2); print $2; exit }' sha256sums)
-          [ -n "$sdk_tar" ] || { echo "SDK tarball not found in sha256sums" >&2; exit 1; }
-          curl -fsSLO "${curl_opts[@]}" "${base_url}/${sdk_tar}"
-          grep -F "${sdk_tar}" sha256sums | sha256sum -c -
-          tar --zstd -xf "$sdk_tar"
-          sdk_dir="/tmp/openwrt-sdk/${sdk_tar%.tar.zst}"
+          sdk_dir=$(find /tmp/openwrt-sdk -maxdepth 1 -mindepth 1 -type d -name "openwrt-sdk-${OPENWRT_VERSION}-*" | head -n 1)
+          if [ -z "$sdk_dir" ]; then
+            curl -fsSLO --connect-timeout 15 --max-time 30 \
+              "https://downloads.openwrt.org/${rel_path}/sha256sums"
+            sdk_tar=$(awk '/openwrt-sdk-.*\.tar\.zst$/ { sub(/^\*/, "", $2); print $2; exit }' sha256sums)
+            [ -n "$sdk_tar" ] || { echo "SDK tarball not found in sha256sums" >&2; exit 1; }
+            downloaded=0
+            for mirror in \
+              "https://ftp.halifax.rwth-aachen.de/openwrt" \
+              "https://downloads.openwrt.org"; do
+              echo "Trying ${mirror}/${rel_path}/${sdk_tar} ..."
+              if curl -fsSL --connect-timeout 15 --speed-time 20 --speed-limit 50000 --max-time 300 \
+                -o "${sdk_tar}" "${mirror}/${rel_path}/${sdk_tar}" &&
+                grep -F "${sdk_tar}" sha256sums | sha256sum -c -; then
+                downloaded=1
+                break
+              fi
+              rm -f "${sdk_tar}"
+            done
+            [ "$downloaded" = 1 ] || { echo "Failed to download verified SDK tarball" >&2; exit 1; }
+            tar --zstd -xf "$sdk_tar"
+            rm -f "$sdk_tar" sha256sums
+            sdk_dir="/tmp/openwrt-sdk/${sdk_tar%.tar.zst}"
+          fi
           echo "dir=${sdk_dir}" >> "$GITHUB_OUTPUT"
 
       - name: Build LuCI APK packages
         run: |
           cd "${{ steps.sdk.outputs.dir }}"
-          ./scripts/feeds update luci
-          ./scripts/feeds install luci-base
+          if [ ! -x staging_dir/hostpkg/bin/po2lmo ]; then
+            ./scripts/feeds update luci
+            ./scripts/feeds install luci-base
+            make defconfig
+            make package/feeds/luci/luci-base/host/compile -j"$(nproc)" V=s
+          fi
           ln -sfn "${GITHUB_WORKSPACE}" package/luci-app-cddns
-          make defconfig
-          make package/feeds/luci/luci-base/host/compile -j"$(nproc)" V=s
           if [ -x staging_dir/host/bin/ucode ]; then
             staging_dir/host/bin/ucode -c -o /dev/null "${GITHUB_WORKSPACE}/root/usr/bin/cddns"
           fi
+          make -r -C package/luci-app-cddns TOPDIR="$PWD" \
+            CONFIG_PACKAGE_luci-app-cddns=m \
+            CONFIG_PACKAGE_luci-i18n-cddns-zh-cn=m \
+            clean
           make -r -C package/luci-app-cddns TOPDIR="$PWD" \
             CONFIG_PACKAGE_luci-app-cddns=m \
             CONFIG_PACKAGE_luci-i18n-cddns-zh-cn=m \
