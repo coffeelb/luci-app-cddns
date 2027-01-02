@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-// CDDNS core updater: Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), and Cloudflare.
+// CDDNS core updater: Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), Huawei Cloud (DNS), and Cloudflare.
 // Compatible with OpenWrt 23.05 ~ 25.12 ucode (no openssl-util / jsonfilter required).
 'use strict';
 
@@ -588,6 +588,96 @@ function cloudflare_update(token, domain, sub, rtype, ip, proxied) {
 	return ok;
 }
 
+function huawei_call(ak, sk, method, path, query, payload_obj) {
+	let host = 'dns.myhuaweicloud.com', t = gmtime(time());
+	let xdate = sprintf('%04d%02d%02dT%02d%02d%02dZ', t.year, t.mon, t.mday, t.hour, t.min, t.sec);
+	let uri_parts = [];
+	for (let seg in split(path, '/')) push(uri_parts, urlencode(seg));
+	let canon_uri = join('/', uri_parts);
+	if (substr(canon_uri, -1) != '/') canon_uri += '/';
+
+	let qpairs = [];
+	if (type(query) == 'object') {
+		for (let k in keys(query)) push(qpairs, [ urlencode(k), urlencode(query[k]) ]);
+		sort(qpairs, function(a, b) { return (a[0] < b[0]) ? -1 : (a[0] > b[0] ? 1 : 0); });
+	}
+	let qparts = [];
+	for (let p in qpairs) push(qparts, p[0] + '=' + p[1]);
+	let qs = join('&', qparts);
+
+	let body = (payload_obj != null) ? sprintf('%J', payload_obj) : '';
+	let shdr = 'content-type;host;x-sdk-date';
+	let chdr = sprintf('content-type:application/json\nhost:%s\nx-sdk-date:%s\n', host, xdate);
+	let creq = sprintf('%s\n%s\n%s\n%s\n%s\n%s', method, canon_uri, qs, chdr, shdr, bytes_to_hex(sha256_bytes(body)));
+	let sts = sprintf('SDK-HMAC-SHA256\n%s\n%s', xdate, bytes_to_hex(sha256_bytes(creq)));
+	let sig = bytes_to_hex(hmac_bytes(sha256_bytes, sk, sts));
+	let authz = sprintf('SDK-HMAC-SHA256 Access=%s, SignedHeaders=%s, Signature=%s', ak, shdr, sig);
+
+	return http_call({
+		url: 'https://' + host + path + (length(qs) ? ('?' + qs) : ''),
+		method,
+		headers: [ 'Authorization: ' + authz, 'Content-Type: application/json', 'Host: ' + host, 'X-Sdk-Date: ' + xdate ],
+		body: (payload_obj != null) ? body : null
+	});
+}
+
+function huawei_err(resp) {
+	let code = resp.error_code || resp.code;
+	if (!code) return null;
+	let msg = resp.error_msg || resp.message || '';
+	return code + (length(msg) ? ' ' + msg : '');
+}
+
+function huawei_update(ak, sk, domain, sub, rtype, ip) {
+	let full = (!length(sub) || sub == '@') ? domain : (sub + '.' + domain);
+	let fqdn_dot = full + '.', domain_dot = domain + '.';
+	let tag = sprintf('[Huawei][%s]', full);
+
+	let rresp = parse_api(tag, 'describe',
+		huawei_call(ak, sk, 'GET', '/v2.1/recordsets', { name: fqdn_dot, search_mode: 'equal', type: rtype }, null), huawei_err);
+	if (!rresp) return false;
+
+	let exact = [];
+	for (let r in (type(rresp.recordsets) == 'array' ? rresp.recordsets : []))
+		if (type(r) == 'object' && r.name == fqdn_dot && r.type == rtype) push(exact, r);
+
+	let rec = null;
+	for (let r in exact) {
+		if (!r.line || r.line == 'default_view') { rec = r; break; }
+	}
+	if (!rec && length(exact)) {
+		log('ERROR', tag + ' records exist but none on line default_view, update skipped');
+		return false;
+	}
+
+	if (rec) {
+		if (type(rec.records) == 'array' && length(rec.records) == 1 && rec.records[0] == ip) {
+			log('INFO', sprintf('%s IP unchanged (%s)', tag, ip));
+			return true;
+		}
+		let uresp = parse_api(tag, 'update', huawei_call(ak, sk, 'PUT',
+			'/v2.1/zones/' + rec.zone_id + '/recordsets/' + rec.id, null,
+			{ name: rec.name, type: rtype, records: [ ip ], ttl: rec.ttl || 300 }), huawei_err);
+		if (!uresp) return false;
+	} else {
+		let zresp = parse_api(tag, 'zone lookup',
+			huawei_call(ak, sk, 'GET', '/v2/zones', { name: domain_dot, search_mode: 'equal', type: 'public' }, null), huawei_err);
+		if (!zresp) return false;
+		let zid = null;
+		for (let z in (type(zresp.zones) == 'array' ? zresp.zones : []))
+			if (type(z) == 'object' && z.name == domain_dot) { zid = z.id; break; }
+		if (!zid) { log('ERROR', sprintf('%s zone not found for domain %s', tag, domain)); return false; }
+
+		let cresp = parse_api(tag, 'update', huawei_call(ak, sk, 'POST',
+			'/v2.1/zones/' + zid + '/recordsets', null,
+			{ name: fqdn_dot, type: rtype, records: [ ip ], ttl: 300 }), huawei_err);
+		if (!cresp) return false;
+	}
+
+	log('INFO', sprintf('%s updated to %s', tag, ip));
+	return true;
+}
+
 // ---- Service runner, cron & CLI ----
 
 function handle_service(s, state) {
@@ -610,6 +700,7 @@ function handle_service(s, state) {
 		if (substr(sid, 0, 4) == 'AKID') { plabel = 'Tencent'; tc_mode = 'cam'; }
 		else plabel = 'DNSPod';
 	} else if (provider == 'aliyun') plabel = 'Aliyun';
+	else if (provider == 'huawei') plabel = 'Huawei';
 	else if (provider == 'cloudflare') plabel = 'Cloudflare';
 
 	if (!length(domain) || !length(skey) || (provider != 'cloudflare' && !length(sid))) {
@@ -645,6 +736,7 @@ function handle_service(s, state) {
 			res = (tc_mode == 'cam') ? tencent_update(sid, skey, domain, sub, rtype, ip)
 			                         : dnspod_token_update(sid, skey, domain, sub, rtype, ip);
 		else if (provider == 'aliyun')     res = aliyun_update(sid, skey, domain, sub, rtype, ip);
+		else if (provider == 'huawei')     res = huawei_update(sid, skey, domain, sub, rtype, ip);
 		else if (provider == 'cloudflare') res = cloudflare_update(skey, domain, sub, rtype, ip, proxied);
 		else { log('ERROR', sprintf('[%s][%s] unknown provider: %s', plabel, fqdn, provider)); return false; }
 		if (!res) ok = false;
@@ -726,13 +818,12 @@ function do_guard() {
 }
 
 let cmd = length(ARGV) ? ARGV[0] : '';
-if (cmd == 'update')                exit(do_update());
-else if (cmd == 'guard')            exit(do_guard());
-else if (cmd == 'sync_cron')        exit(sync_cron(null));
-else if (cmd == 'start-delayed')  { sleep(60000); exit(do_guard()); }
-else if (cmd == 'hotplug-delayed'){ sleep(10000); exit(do_guard()); }
-else if (cmd == 'clearlog')       { write_file(LOG_FILE, '', 0644); exit(0); }
+if (cmd == 'update')               exit(do_update());
+else if (cmd == 'guard')           exit(do_guard());
+else if (cmd == 'sync_cron')       exit(sync_cron(null));
+else if (cmd == 'start-delayed') { sleep(60000); exit(do_guard()); }
+else if (cmd == 'clearlog')      { write_file(LOG_FILE, '', 0644); exit(0); }
 else {
-	printf('usage: /usr/bin/cddns {update|guard|sync_cron|start-delayed|hotplug-delayed|clearlog}\n');
+	printf('usage: /usr/bin/cddns {update|guard|sync_cron|start-delayed|clearlog}\n');
 	exit(1);
 }

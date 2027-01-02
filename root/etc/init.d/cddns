@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
-# CDDNS init script: cron driven; WAN reconnect updates are handled by the
-# declarative hotplug file at /etc/hotplug.d/iface/90-cddns
+# CDDNS init script: cron driven; WAN reconnect updates are handled via
+# procd native interface triggers (with 10s debounce).
 
 START=99
 STOP=10
@@ -34,13 +34,8 @@ start_service() {
 	fi
 }
 
-# remove the cron entry without restarting cron; start() reloads after writing
-cleanup() {
-	remove_cron
-}
-
 stop_service() {
-	cleanup
+	remove_cron
 	# kill in-flight cddns scripts by full cmdline (pkill is not in stock busybox)
 	for f in $(grep -la '/usr/bin/cddns' /proc/[0-9]*/cmdline 2>/dev/null); do
 		pid=${f#/proc/}; pid=${pid%%/*}
@@ -49,7 +44,36 @@ stop_service() {
 }
 
 service_triggers() {
+	local enabled ifaces="" iface
+
+	procd_open_trigger
 	procd_add_reload_trigger cddns
+
+	config_load cddns
+	config_get_bool enabled global enabled 1
+	if [ "$enabled" = "1" ]; then
+		_collect_ifaces() {
+			local e s i t
+			config_get_bool e "$1" enabled 1
+			[ "$e" = "1" ] || return 0
+			config_get s "$1" ip_source iface
+			[ "$s" = "custom" ] && return 0
+			config_get i "$1" iface wan
+			case " $ifaces " in *" $i "*) ;; *) ifaces="$ifaces $i" ;; esac
+			config_get t "$1" record_type A
+			if [ "$t" = "A+AAAA" ]; then
+				config_get i "$1" iface6 wan6
+				case " $ifaces " in *" $i "*) ;; *) ifaces="$ifaces $i" ;; esac
+			fi
+		}
+		config_foreach _collect_ifaces service
+
+		local PROCD_RELOAD_DELAY=10000
+		for iface in $ifaces; do
+			procd_add_interface_trigger "interface.*.up" "$iface" /usr/bin/cddns guard
+		done
+	fi
+	procd_close_trigger
 }
 
 reload_service() {

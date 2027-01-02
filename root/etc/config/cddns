@@ -9,7 +9,7 @@ config cddns 'global'
 # config service 'home'
 #	option label '家里 IPv4'
 #	option enabled '1'
-#	option provider 'tencent'        # tencent | aliyun | cloudflare
+#	option provider 'tencent'        # tencent | aliyun | huawei | cloudflare
 #	option domain 'example.com'
 #	option subdomain 'home'
 #	option record_type 'A'           # A | AAAA | A+AAAA
@@ -17,5 +17,5 @@ config cddns 'global'
 #	option ip_source 'iface'         # iface | url | custom
 #	option iface 'wan'
 #	option iface6 'wan6'             # A+AAAA only
-#	option secret_id ''              # tencent / aliyun only
+#	option secret_id ''              # tencent / aliyun / huawei only
 #	option secret_key ''             # cloudflare: API Token

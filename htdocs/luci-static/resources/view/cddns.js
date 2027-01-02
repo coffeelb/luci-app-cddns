@@ -53,7 +53,7 @@ return view.extend({
 		};
 
 		m = new form.Map('cddns', _('CDDNS'),
-			_('Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), and Cloudflare.'));
+			_('Dynamic DNS client for Tencent Cloud (DNSPod / DNSPod Token), Alibaba Cloud (Alidns), Huawei Cloud (DNS), and Cloudflare.'));
 
 		s = m.section(form.NamedSection, 'global', 'cddns', _('Global Settings'));
 		s.anonymous = true;
@@ -135,6 +135,7 @@ return view.extend({
 		o = s.option(form.ListValue, 'provider', _('Provider'));
 		o.value('tencent', _('Tencent Cloud (DNSPod)'));
 		o.value('aliyun', _('Alibaba Cloud (Alidns)'));
+		o.value('huawei', _('Huawei Cloud (DNS)'));
 		o.value('cloudflare', _('Cloudflare'));
 
 		o = s.option(form.Value, 'domain', _('Domain'));
@@ -205,6 +206,7 @@ return view.extend({
 		o = s.option(form.Value, 'secret_id', _('SecretId / Token ID'));
 		o.depends('provider', 'tencent');
 		o.depends('provider', 'aliyun');
+		o.depends('provider', 'huawei');
 		o.rmempty = false;
 		o.modalonly = true;
 
